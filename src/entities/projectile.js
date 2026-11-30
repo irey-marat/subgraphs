@@ -34,6 +34,7 @@ export class Projectile {
       this.createdAt = performance.now();
       this.alive = true;
       this.element = null;
+      this.visualHeightPx = 0;
       this.suppressedCells = new Set();
       this.ricochetCount = 0;
       return;
@@ -60,6 +61,7 @@ export class Projectile {
     this.alive = true;
 
     this.element = null;
+    this.visualHeightPx = 0;
 
     this.suppressedCells = new Set();
     this.ricochetCount = 0;
@@ -84,113 +86,87 @@ export class Projectile {
       return false;
     }
 
-    const stepCells = (this.velocityPx * dt) / CELL_SIZE;
+    if (dt <= 0) return true;
+    const remainingRange = Math.max(0, this.maxCells - this.traveledCells);
+    if (remainingRange <= 0) {
+      if (this.isRocket) this.detonate(this.wx, this.wy);
+      return false;
+    }
+    const stepCells = Math.min((this.velocityPx * dt) / CELL_SIZE, remainingRange);
+    if (stepCells <= 0) return true;
     const nx = this.wx + this.dirX * stepCells;
     const ny = this.wy + this.dirY * stepCells;
 
-    this.E *= (1 - this.ammo.dragPerCell * stepCells);
+    this.E *= Math.max(0, 1 - this.ammo.dragPerCell * stepCells);
 
-    const cellX = Math.floor(nx);
-    const cellY = Math.floor(ny);
+
     const grid = this.world.grid;
+    const startCellX = Math.floor(this.wx);
+    const startCellY = Math.floor(this.wy);
+    const endCellX = Math.floor(nx);
+    const endCellY = Math.floor(ny);
+    const traversed = grid.getLineCells(startCellX, startCellY, endCellX, endCellY);
+    const cells = traversed.length > 1 ? traversed.slice(1) : traversed;
+    const processedObstacles = new Set();
 
-    const obs = grid.getObstacleAtCell(cellX, cellY);
-    if (obs && obs.obstacleResistance > 0) {
-      if (this.isRocket) {
-        this.detonate(nx, ny);
+    for (const cell of cells) {
+      const cellX = cell.x;
+      const cellY = cell.y;
+      const obs = grid.getObstacleAtCell(cellX, cellY);
+      if (obs && obs.obstacleResistance > 0 && !processedObstacles.has(obs.id)) {
+        processedObstacles.add(obs.id);
+        if (this.isRocket) {
+          this.detonate(cellX + 0.5, cellY + 0.5);
+          return false;
+        }
+
+        const ricochetResult = this.tryRicochet(obs);
+        if (ricochetResult === 'ricochet') {
+          this.wx = nx;
+          this.wy = ny;
+          this.traveledCells += stepCells;
+          return true;
+        }
+        if (ricochetResult === 'absorbed') return false;
+
+        const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
+        const penMm = this.penetrationMm();
+        if (penMm < resMm) {
+          this.E *= (1 - resMm / Math.max(penMm, 0.01));
+        } else {
+          this.E *= (1 - (resMm / Math.max(penMm, 0.01)) * 0.3);
+        }
+        if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
+      }
+
+
+      const target = this.world.checkHit(cellX, cellY, this.owner);
+      if (target) {
+        if (this.isRocket) this.detonate(cellX + 0.5, cellY + 0.5, target);
+        else this.applyDamage(target);
         return false;
       }
 
-      const ricochetResult = this.tryRicochet(obs);
-      if (ricochetResult === 'ricochet') {
-        this.wx = nx;
-        this.wy = ny;
-        this.traveledCells += stepCells;
-        return true;
-      }
-      if (ricochetResult === 'absorbed') {
-        return false;
-      }
-
-      const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
-      const penMm = this.penetrationMm();
-      if (penMm < resMm) {
-        this.E *= (1 - resMm / Math.max(penMm, 0.01));
-      } else {
-        this.E *= (1 - (resMm / penMm) * 0.3);
-      }
-      if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
+      this.applyFlybySuppression(cellX, cellY);
     }
 
-    const target = this.world.checkHit(cellX, cellY, this.owner);
-    if (target) {
-      if (this.isRocket) this.detonate(nx, ny, target);
-      else this.applyDamage(target);
-      return false;
-    }
-
-    this.applyFlybySuppression(cellX, cellY);
-
-    if (this.traveledCells >= this.maxCells) {
-      if (this.isRocket) this.detonate(nx, ny);
-      return false;
-    }
 
     this.wx = nx;
     this.wy = ny;
     this.traveledCells += stepCells;
+    if (this.traveledCells >= this.maxCells) {
+      if (this.isRocket) this.detonate(nx, ny);
+      return false;
+    }
     return true;
   }
 
   tryRicochet(obs) {
-    if (!obs.material) return 'none';
-    if (this.ricochetCount >= 2) return 'none';
-
-    const material = obs.material;
-
-    const dot = -(this.dirX * (-this.dirX) + this.dirY * (-this.dirY));
-    const normalX = -this.dirX;
-    const normalY = -this.dirY;
-    const cosAngle = Math.max(-1, Math.min(1, -(this.dirX * normalX + this.dirY * normalY)));
-    const angleRad = Math.acos(cosAngle);
-    const angleDeg = angleRad * 180 / Math.PI;
-
-    const maxAngleRad = BALLISTICS.RICOCHET_MAX_ANGLE_DEG * Math.PI / 180;
-
-    if (angleRad > maxAngleRad) return 'none';
-
-    const chance = material.ricochetChance * (1 - angleRad / maxAngleRad);
-    if (Math.random() >= chance) return 'none';
-
-    const energyLoss = BALLISTICS.RICOCHET_ENERGY_LOSS_BASE + material.ricochetEnergyLoss;
-    this.E *= Math.max(0.1, 1 - energyLoss);
-
-    if (this.E < BALLISTICS.MIN_ENERGY_J) return 'absorbed';
-
-    const dotDirNormal = this.dirX * normalX + this.dirY * normalY;
-    let rx = this.dirX - 2 * dotDirNormal * normalX;
-    let ry = this.dirY - 2 * dotDirNormal * normalY;
-
-    const randomRad = (Math.random() - 0.5) * 2 * (BALLISTICS.RICOCHET_ANGLE_RANDOM_DEG * Math.PI / 180);
-    const cosR = Math.cos(randomRad);
-    const sinR = Math.sin(randomRad);
-    const finalX = rx * cosR - ry * sinR;
-    const finalY = rx * sinR + ry * cosR;
-
-    const len = Math.hypot(finalX, finalY) || 1;
-    this.dirX = finalX / len;
-    this.dirY = finalY / len;
-
-    this.ricochetCount++;
-
-    this.velocityPx *= Math.sqrt(Math.max(0, this.E / this.E0)) / Math.max(0.01, this.velocityPx / (this.v0 * CELL_SIZE));
-
-    const physicalSpeedPx = Math.sqrt(2 * this.E / this.massKg) * CELL_SIZE;
-    const maxVisualSpeedPx = BALLISTICS.VISUAL_SPEED_CELLS_PER_FRAME * CELL_SIZE * 60;
-    this.velocityPx = Math.min(physicalSpeedPx, maxVisualSpeedPx);
-
-    return 'ricochet';
+    // Ricochets are disabled until collision geometry can provide a reliable
+    // surface normal. Current grid cells do not contain enough information.
+    return 'none';
   }
+
 
   applyFlybySuppression(cellX, cellY) {
     const key = cellX + ',' + cellY;
@@ -223,9 +199,11 @@ export class Projectile {
       return false;
     }
 
-    const t = Math.min(1, elapsed / g.fuseTime);
+    const flightTime = Math.max(1, g.travelTime || g.fuseTime);
+    const t = Math.min(1, elapsed / flightTime);
     this.wx = g.startGx + 0.5 + (g.targetGx - g.startGx) * t;
     this.wy = g.startGy + 0.5 + (g.targetGy - g.startGy) * t;
+    this.visualHeightPx = Math.sin(Math.PI * t) * CELL_SIZE * 0.5;
     return true;
   }
 

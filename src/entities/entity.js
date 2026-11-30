@@ -28,14 +28,16 @@ export class Entity {
     this.spriteElement = null;
     this.hpBarElement = null;
     this.facingAngle = 0;
-    this.lastTurnTime = 0;
-    this.lastMoveOrTurn = 0;
+    this.lastTurnTime = performance.now();
+    this.lastMoveOrTurn = this.lastTurnTime;
 
     this.activeWeaponSlot = 'primary';
     this.currentWeaponId = null;
     this.currentAmmo = 0;
+    this.weaponAmmo = {};
     this.isReloading = false;
     this.reloadEndTime = 0;
+    this.reloadToken = 0;
     this.lastShotTime = 0;
 
     this.recoil = 0;
@@ -61,8 +63,13 @@ export class Entity {
     const weapon = WEAPONS[weaponId];
     if (!weapon) return false;
     this.currentWeaponId = weaponId;
-    this.inventory.equip(weapon.slot, { id: weaponId, weight: weapon.weight });
+    const inventorySlot = weapon.slot === 'primary' ? 'weapon' : weapon.slot;
+    this.inventory.equip(inventorySlot, { id: weaponId, weight: weapon.weight });
     this.currentAmmo = weapon.magazineSize;
+    this.weaponAmmo[weaponId] = this.currentAmmo;
+    this.reloadToken++;
+    this.isReloading = false;
+    this.reloadEndTime = 0;
     return true;
   }
 
@@ -73,10 +80,16 @@ export class Entity {
     if (!item) return false;
     const weapon = WEAPONS[item.id];
     if (!weapon) return false;
+    if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
+    this.reloadToken++; // Invalidates any delayed reload callback for the old weapon.
     this.activeWeaponSlot = targetSlot;
     this.currentWeaponId = item.id;
-    this.currentAmmo = weapon.magazineSize;
+    this.currentAmmo = this.weaponAmmo[item.id] !== undefined
+      ? this.weaponAmmo[item.id]
+      : weapon.magazineSize;
+    this.weaponAmmo[item.id] = this.currentAmmo;
     this.isReloading = false;
+    this.reloadEndTime = 0;
     this.currentBurstId = null;
     this.bloom = 0;
     return true;
@@ -98,15 +111,36 @@ export class Entity {
   faceTarget(targetGx, targetGy) {
     const dx = targetGx - this.gx;
     const dy = targetGy - this.gy;
-    if (dx !== 0 || dy !== 0) {
-      this.facingAngle = Math.atan2(dy, dx);
+    if (dx === 0 && dy === 0) return;
+
+    const targetAngle = Math.atan2(dy, dx);
+    let angleDelta = targetAngle - this.facingAngle;
+    angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
+    if (Math.abs(angleDelta) > 0.015) {
+      this.facingAngle = targetAngle;
       this.lastMoveOrTurn = performance.now();
     }
   }
 
   smoothFaceTarget(targetGx, targetGy, now) {
-    if (now - this.lastTurnTime < BOT_TURN_DELAY_MS) return;
-    this.faceTarget(targetGx, targetGy);
+    const dx = targetGx - this.gx;
+    const dy = targetGy - this.gy;
+    if (dx === 0 && dy === 0) return;
+
+    const elapsed = now - this.lastTurnTime;
+    if (elapsed < BOT_TURN_DELAY_MS) return;
+
+    const targetAngle = Math.atan2(dy, dx);
+    let angleDelta = targetAngle - this.facingAngle;
+    angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
+    const maxTurn = 3.0 * Math.min(elapsed / 1000, 0.3);
+    const turn = Math.max(-maxTurn, Math.min(maxTurn, angleDelta));
+
+    if (Math.abs(turn) > 0.015) {
+      this.facingAngle += turn;
+      this.facingAngle = Math.atan2(Math.sin(this.facingAngle), Math.cos(this.facingAngle));
+      this.lastMoveOrTurn = now;
+    }
     this.lastTurnTime = now;
   }
 
@@ -144,6 +178,7 @@ export class Entity {
     const weapon = this.getActiveWeapon();
     if (!weapon) return false;
     const now = performance.now();
+    if (this.isReloading) return false;
     if (now - this.lastShotTime < weapon.fireRate) return false;
     if (this.currentAmmo <= 0) { this.reload(); return false; }
     if (this.getDistanceTo(targetGx, targetGy, 'euclidean') > weapon.range) return false;
@@ -154,7 +189,9 @@ export class Entity {
     if (!visible) return false;
 
     this.lastShotTime = now;
-    this.faceTarget(targetGx, targetGy);
+    // Player aiming is controlled directly by the input target. Bots must
+    // retain the orientation reached by their gradual aiming process.
+    if (this.isPlayer) this.faceTarget(targetGx, targetGy);
     this.updateSpriteRotation();
 
     const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
@@ -211,21 +248,29 @@ export class Entity {
     const dirX = dx / len;
     const dirY = dy / len;
 
-    const spreadAngle = (1 - finalAccuracy) * 0.75 + this.bloom;
+    const ammo = AMMUNITION_TYPES[weapon.ammoId];
+    const pellets = ammo.pellets || 1;
+    const isShotgun = pellets > 1;
+    const spreadAngle = isShotgun
+      ? 0
+      : (1 - finalAccuracy) * 0.35
+        + this.bloom * (weapon.recoilSpreadMultiplier || 0.5)
+        + this.recoil * 0.08 * (weapon.recoilSpreadMultiplier || 0.5);
     const angleOffset = (Math.random() - 0.5) * spreadAngle;
     const cos = Math.cos(angleOffset);
     const sin = Math.sin(angleOffset);
     const finalDirX = dirX * cos - dirY * sin;
     const finalDirY = dirX * sin + dirY * cos;
 
-    const ammo = AMMUNITION_TYPES[weapon.ammoId];
-    const pellets = ammo.pellets || 1;
-
     for (let i = 0; i < pellets; i++) {
       let pdx = finalDirX;
       let pdy = finalDirY;
       if (pellets > 1) {
-        const pAngle = (Math.random() - 0.5) * (1 - weapon.accuracy) * 0.3;
+        // Shotguns use their own wider pellet cone, then scale it by the
+        // shooter's current accuracy state (movement, suppression, bloom).
+        const pelletSpread = weapon.pelletSpread || 0.38;
+        const stateScale = 1 + (1 - finalAccuracy) * 0.5 + this.bloom * 0.25;
+        const pAngle = (Math.random() - 0.5) * pelletSpread * stateScale;
         pdx = finalDirX * Math.cos(pAngle) - finalDirY * Math.sin(pAngle);
         pdy = finalDirX * Math.sin(pAngle) + finalDirY * Math.cos(pAngle);
       }
@@ -240,6 +285,7 @@ export class Entity {
     }
 
     this.currentAmmo--;
+    if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
     this.recoil = Math.min(weapon.maxRecoil, this.recoil + weapon.recoilPerShot);
     this.bloom = Math.min(weapon.bloomMax, this.bloom + weapon.bloomPerShot);
   }
@@ -257,7 +303,9 @@ export class Entity {
     this.inventory.belt[idx] = null;
 
     this.lastShotTime = now;
-    this.faceTarget(targetGx, targetGy);
+    // Player aiming is controlled directly by the input target. Bots must
+    // retain the orientation reached by their gradual aiming process.
+    if (this.isPlayer) this.faceTarget(targetGx, targetGy);
     this.updateSpriteRotation();
 
     const grenade = {
@@ -265,6 +313,7 @@ export class Entity {
       targetGx,
       targetGy,
       fuseTime: 1500,
+      travelTime: Math.max(200, Math.round(Math.hypot(targetGx - this.gx, targetGy - this.gy) / 8 * 1000)),
       throwTime: now,
       startGx: this.gx,
       startGy: this.gy
@@ -295,9 +344,12 @@ export class Entity {
     this.isReloading = true;
     this.reloadEndTime = performance.now() + weapon.reloadTime;
     const self = this;
+    const weaponId = this.currentWeaponId;
+    const token = ++this.reloadToken;
     this.world.taskQueue.schedule(weapon.reloadTime, () => {
-      if (!self.isAlive) return;
+      if (!self.isAlive || self.reloadToken !== token || self.currentWeaponId !== weaponId) return;
       self.currentAmmo = weapon.magazineSize;
+      self.weaponAmmo[weaponId] = self.currentAmmo;
       self.isReloading = false;
       self.reloadEndTime = 0;
     });
@@ -373,6 +425,7 @@ export class Entity {
       activeWeaponSlot: this.activeWeaponSlot,
       currentWeaponId: this.currentWeaponId,
       currentAmmo: this.currentAmmo,
+      weaponAmmo: { ...this.weaponAmmo },
       facingAngle: this.facingAngle,
       xp: this.xp,
       level: this.level,

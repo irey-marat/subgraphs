@@ -120,12 +120,14 @@ export class GridSystem {
   hasLineOfSight(x0, y0, x1, y1) {
     const cells = this.getLineCells(x0, y0, x1, y1);
     const processed = new Set();
+    let visionObstruction = 0;
     for (let i = 1; i < cells.length - 1; i++) {
       const cell = cells[i];
       const obs = this.getObstacleAtCell(cell.x, cell.y);
       if (obs && !processed.has(obs.id)) {
         processed.add(obs.id);
-        if (obs.visionBlock >= 1.0) return false;
+        visionObstruction += Math.max(0, obs.visionBlock || 0);
+        if (visionObstruction >= 1.0) return false;
       }
       if (this.world && this.world.isSmokeAt && this.world.isSmokeAt(cell.x, cell.y)) {
         return false;

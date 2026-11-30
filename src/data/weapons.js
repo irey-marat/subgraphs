@@ -52,7 +52,7 @@ export const WEAPONS = {
     burstCount: 1, burstInterval: 0, preferredDistance: 4,
     weight: 9, magazineSize: 8, reloadTime: 2600,
     recoilPerShot: 0.22, recoilRecovery: 0.11, maxRecoil: 0.65, recoilSpreadMultiplier: 0.45,
-    aimTime: 250, movementPenalty: 0.75, firstShotMultiplier: 1.05,
+    aimTime: 250, movementPenalty: 0.75, firstShotMultiplier: 1.05, pelletSpread: 0.38,
     recoveryDelay: 200, bloomPerShot: 0.06, bloomMax: 0.55, bloomRecovery: 0.55
   },
   rocket_launcher: {

@@ -15,6 +15,7 @@ const BOT_GRENADE_RANGE = 5;
 const BOT_MEDKIT_THRESHOLD = 0.35;
 const BOT_GRENADE_COOLDOWN_MS = 8000;
 const LOST_TARGET_SEARCH_MS = 3000;
+const LOST_TARGET_PATROL_MS = 8000;
 const LOST_TARGET_SEARCH_RADIUS = 3;
 const ROCKET_TRAJECTORY_CHECK_CELLS = 3;
 const ROCKET_OBSTACLE_THRESHOLD = 0.3;
@@ -105,6 +106,7 @@ export class BotBrain {
     this.lastMedkitTime = 0;
     this.holdFireUntil = 0;
     this.lastSuppressiveFireTime = 0;
+    this.suppressiveAimStartTime = 0;
 
     this.isAiming = false;
     this.aimStartTime = 0;
@@ -115,6 +117,7 @@ export class BotBrain {
     this.lastMoveRequestTime = 0;
 
     this.lastSentSpottedTime = 0;
+    this.lastPublishedAllyAction = null;
     this.lastSentPlayerPos = null;
     this.lastReceivedMsgIds = new Set();
     this.radioQueue = [];
@@ -131,6 +134,7 @@ export class BotBrain {
 
     this.wasInCombat = false;
     this.wasPlayerVisible = false;
+    this.wasLowHealth = false;
 
     this.generatePatrolRoute();
   }
@@ -158,11 +162,24 @@ export class BotBrain {
   }
 
   publishAllyAction(type, data) {
+    const now = performance.now();
+    const previous = this.lastPublishedAllyAction;
+    const sameType = previous && previous.type === type;
+    const sameData = previous && JSON.stringify(previous.data) === JSON.stringify(data || {});
+    const movedEnough = previous && data && previous.data &&
+      data.gx !== undefined && data.gy !== undefined &&
+      previous.data.gx !== undefined && previous.data.gy !== undefined &&
+      Math.max(Math.abs(data.gx - previous.data.gx), Math.abs(data.gy - previous.data.gy)) >= 2;
+
+    // Repeated identical actions are suppressed. Same-type updates are only
+    // refreshed periodically unless the reported position changed materially.
+    if (sameType && sameData && now - previous.time < 3000) return;
+    if (sameType && !sameData && !movedEnough && now - previous.time < 1500) return;
+
+    this.lastPublishedAllyAction = { type, data: data || {}, time: now };
     this.logEvent('ally_action', { type, data });
     const gm = this.getGroupManager();
-    if (gm) {
-      gm.logGroupAction(this.entity, type, data);
-    }
+    if (gm) gm.logGroupAction(this.entity, type, data);
   }
 
   readContext() {
@@ -201,11 +218,9 @@ export class BotBrain {
     const gm = this.getGroupManager();
     if (gm) {
       const groupActions = gm.getGroupActions(this.entity);
-      if (groupActions.length > 0) {
-        const recent = groupActions[groupActions.length - 1];
-        if (recent && recent.botId !== this.entity.id) {
-          ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
-        }
+      const recent = groupActions.slice().reverse().find((action) => action.botId !== this.entity.id);
+      if (recent) {
+        ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
       }
     }
 
@@ -213,18 +228,20 @@ export class BotBrain {
   }
 
   serializeState() {
+    const now = performance.now();
+    const ageOf = (time) => time ? Math.max(0, now - time) : null;
     return {
       state: this.state,
       currentIntent: this.currentIntent,
-      intentStartTime: this.intentStartTime,
-      intentExpiry: this.intentExpiry,
-      lastIntentChange: this.lastIntentChange,
+      intentStartAgeMs: ageOf(this.intentStartTime),
+      intentExpiryRemainingMs: this.intentExpiry ? Math.max(0, this.intentExpiry - now) : 0,
+      lastIntentChangeAgeMs: ageOf(this.lastIntentChange),
       interest: this.interest,
       awareness: this.awareness,
       lastSeenPlayerPos: this.lastSeenPlayerPos ? {
         gx: this.lastSeenPlayerPos.gx,
         gy: this.lastSeenPlayerPos.gy,
-        time: this.lastSeenPlayerPos.time,
+        ageMs: ageOf(this.lastSeenPlayerPos.time),
         conf: this.lastSeenPlayerPos.conf || 0.9
       } : null,
       alertPosition: this.alertPosition,
@@ -232,24 +249,41 @@ export class BotBrain {
       firingPosition: this.firingPosition,
       patrolRoute: this.patrolRoute ? this.patrolRoute.map((p) => ({ gx: p.gx, gy: p.gy })) : [],
       patrolIndex: this.patrolIndex,
-      lastShotTime: this.lastShotTime,
-      lastBurstEndTime: this.lastBurstEndTime,
-      lastGrenadeTime: this.lastGrenadeTime,
-      lastMedkitTime: this.lastMedkitTime,
-      memoryLog: this.memoryLog.slice(-8)
+      lastShotAgeMs: ageOf(this.lastShotTime),
+      lastBurstEndAgeMs: ageOf(this.lastBurstEndTime),
+      lastGrenadeAgeMs: ageOf(this.lastGrenadeTime),
+      lastMedkitAgeMs: ageOf(this.lastMedkitTime),
+      memoryLog: this.memoryLog.slice(-8).map((e) => {
+        const { time, ...entry } = e;
+        return { ...entry, ageMs: ageOf(time) };
+      }),
+      wasLowHealth: this.wasLowHealth
     };
   }
 
+
   deserializeState(data) {
     if (!data) return;
+    const now = performance.now();
+    const restoreAge = (age) => age === null || age === undefined ? 0 : now - Math.max(0, age);
+    const restoreLegacyTimestamp = (time) => (time === undefined || time === null || time > now) ? 0 : time;
     if (data.state) this.state = data.state;
     if (data.currentIntent) this.currentIntent = data.currentIntent;
-    if (data.intentStartTime !== undefined) this.intentStartTime = data.intentStartTime;
-    if (data.intentExpiry !== undefined) this.intentExpiry = data.intentExpiry;
-    if (data.lastIntentChange !== undefined) this.lastIntentChange = data.lastIntentChange;
+    if (data.intentStartAgeMs !== undefined) this.intentStartTime = restoreAge(data.intentStartAgeMs);
+    else if (data.intentStartTime !== undefined) this.intentStartTime = restoreLegacyTimestamp(data.intentStartTime);
+    if (data.intentExpiryRemainingMs !== undefined) this.intentExpiry = now + Math.max(0, data.intentExpiryRemainingMs);
+    else if (data.intentExpiry !== undefined) this.intentExpiry = restoreLegacyTimestamp(data.intentExpiry);
+    if (data.lastIntentChangeAgeMs !== undefined) this.lastIntentChange = restoreAge(data.lastIntentChangeAgeMs);
+    else if (data.lastIntentChange !== undefined) this.lastIntentChange = restoreLegacyTimestamp(data.lastIntentChange);
     if (data.interest !== undefined) this.interest = data.interest;
     if (data.awareness !== undefined) this.awareness = data.awareness;
-    if (data.lastSeenPlayerPos) this.lastSeenPlayerPos = data.lastSeenPlayerPos;
+    if (data.lastSeenPlayerPos) {
+      const pos = { ...data.lastSeenPlayerPos };
+      if (pos.ageMs !== undefined) pos.time = restoreAge(pos.ageMs);
+      else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : (pos.time || now);
+      delete pos.ageMs;
+      this.lastSeenPlayerPos = pos;
+    }
     if (data.alertPosition) this.alertPosition = data.alertPosition;
     if (data.coverPosition) this.coverPosition = data.coverPosition;
     if (data.firingPosition) this.firingPosition = data.firingPosition;
@@ -257,12 +291,25 @@ export class BotBrain {
       this.patrolRoute = data.patrolRoute;
     }
     if (data.patrolIndex !== undefined) this.patrolIndex = data.patrolIndex;
-    if (data.lastShotTime !== undefined) this.lastShotTime = data.lastShotTime;
-    if (data.lastBurstEndTime !== undefined) this.lastBurstEndTime = data.lastBurstEndTime;
-    if (data.lastGrenadeTime !== undefined) this.lastGrenadeTime = data.lastGrenadeTime;
-    if (data.lastMedkitTime !== undefined) this.lastMedkitTime = data.lastMedkitTime;
-    if (Array.isArray(data.memoryLog)) this.memoryLog = data.memoryLog;
+    if (data.lastShotAgeMs !== undefined) this.lastShotTime = restoreAge(data.lastShotAgeMs);
+    else if (data.lastShotTime !== undefined) this.lastShotTime = restoreLegacyTimestamp(data.lastShotTime);
+    if (data.lastBurstEndAgeMs !== undefined) this.lastBurstEndTime = restoreAge(data.lastBurstEndAgeMs);
+    else if (data.lastBurstEndTime !== undefined) this.lastBurstEndTime = restoreLegacyTimestamp(data.lastBurstEndTime);
+    if (data.lastGrenadeAgeMs !== undefined) this.lastGrenadeTime = restoreAge(data.lastGrenadeAgeMs);
+    else if (data.lastGrenadeTime !== undefined) this.lastGrenadeTime = restoreLegacyTimestamp(data.lastGrenadeTime);
+    if (data.lastMedkitAgeMs !== undefined) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
+    else if (data.lastMedkitTime !== undefined) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
+    if (Array.isArray(data.memoryLog)) {
+      this.memoryLog = data.memoryLog.map((e) => {
+        if (e.ageMs !== undefined) return { ...e, time: restoreAge(e.ageMs) };
+        const legacyTime = e.time;
+        return { ...e, time: legacyTime > now ? now - (e.ttl || 8000) - 1 : legacyTime };
+      });
+    }
+    if (data.wasLowHealth !== undefined) this.wasLowHealth = data.wasLowHealth;
+    else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
   }
+
 
   getThinkInterval() {
     if (this.state === AI_STATE.COMBAT) {
@@ -281,8 +328,8 @@ export class BotBrain {
   getAimDelay() {
     const weapon = this.entity.getActiveWeapon();
     const weaponAimTime = weapon ? (weapon.aimTime || 250) : 250;
-    const discipline = this.personality.discipline || 0.5;
-    const accuracySkill = this.personality.accuracySkill || 0.5;
+    const discipline = this.personality.discipline ?? 0.5;
+    const accuracySkill = this.personality.accuracySkill ?? 0.5;
 
     let delay = weaponAimTime + 200 - (discipline * 100) - (accuracySkill * 100);
     delay = Math.max(AI_CONFIG.AIMING_DELAY_MIN_MS, Math.min(AI_CONFIG.AIMING_DELAY_MAX_MS, delay));
@@ -498,12 +545,12 @@ export class BotBrain {
       scores[INTENT.FALL_BACK] += 50 + p.caution * 40;
     }
 
-    if (situation.lastSeenAge < 3 && !hasLOS) {
+    if (situation.lastSeenAge < LOST_TARGET_SEARCH_MS && !hasLOS) {
       scores[INTENT.SEARCH] += 35 + p.aggression * 15;
       scores[INTENT.HOLD] += 10 * p.discipline;
     }
 
-    if (situation.lastSeenAge > 8) {
+    if (situation.lastSeenAge > LOST_TARGET_PATROL_MS) {
       scores[INTENT.PATROL] += 30;
     }
 
@@ -1314,15 +1361,13 @@ export class BotBrain {
       return;
     }
 
-    this.lastShotTime = now;
-
     const lead = this.getLeadTarget(player);
     const targetGx = lead ? lead.gx : player.gx;
     const targetGy = lead ? lead.gy : player.gy;
 
+    if (!this.entity.shoot(targetGx, targetGy)) return;
+    this.lastShotTime = now;
     this.logEvent('shot_fired', { fromGx: this.entity.gx, fromGy: this.entity.gy, tx: targetGx, ty: targetGy });
-
-    this.entity.shoot(targetGx, targetGy);
   }
 
   trySuppressiveFire(now) {
@@ -1341,17 +1386,34 @@ export class BotBrain {
     const friendly = this.isFriendlyInLine(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
     if (friendly) return false;
 
-    this.lastSuppressiveFireTime = now;
-    this.lastShotTime = now;
+    const targetGx = this.lastSeenPlayerPos.gx;
+    const targetGy = this.lastSeenPlayerPos.gy;
+    this.entity.smoothFaceTarget(targetGx, targetGy, now);
+    this.entity.updateSpriteRotation();
+
+    const dx = targetGx - this.entity.gx;
+    const dy = targetGy - this.entity.gy;
+    const targetAngle = Math.atan2(dy, dx);
+    let angleDiff = targetAngle - this.entity.facingAngle;
+    angleDiff = Math.abs(Math.atan2(Math.sin(angleDiff), Math.cos(angleDiff)));
+    if (angleDiff >= 0.25) {
+      this.suppressiveAimStartTime = 0;
+      return false;
+    }
+
+    if (!this.suppressiveAimStartTime || this.entity.lastMoveOrTurn > this.suppressiveAimStartTime) {
+      this.suppressiveAimStartTime = now;
+      return false;
+    }
+    if (now - this.suppressiveAimStartTime < 350) return false;
 
     const offsetX = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
     const offsetY = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
-    const targetGx = this.lastSeenPlayerPos.gx + offsetX;
-    const targetGy = this.lastSeenPlayerPos.gy + offsetY;
+    if (!this.entity.shoot(targetGx + offsetX, targetGy + offsetY)) return false;
 
-    this.entity.faceTarget(targetGx, targetGy);
-    this.entity.updateSpriteRotation();
-    this.entity.shoot(targetGx, targetGy);
+    this.lastSuppressiveFireTime = now;
+    this.lastShotTime = now;
+    this.suppressiveAimStartTime = 0;
     return true;
   }
 
@@ -1384,13 +1446,17 @@ export class BotBrain {
 
     const situation = this.assessSituation(now);
 
+    const isLowHealth = situation.hpPercent < 0.2;
+    const enteredLowHealth = isLowHealth && !this.wasLowHealth;
+
     const criticalChange =
       (this.state === AI_STATE.COMBAT && !this.wasInCombat) ||
-      (situation.hpPercent < 0.2) ||
+      enteredLowHealth ||
       (situation.playerVisible && !this.wasPlayerVisible);
 
     this.wasInCombat = this.state === AI_STATE.COMBAT;
     this.wasPlayerVisible = situation.playerVisible;
+    this.wasLowHealth = isLowHealth;
 
     const newIntent = this.chooseIntent(situation, now);
     if (criticalChange) {
@@ -1615,7 +1681,9 @@ export class BotBrain {
     angleDiff = Math.min(angleDiff, Math.PI * 2 - angleDiff);
 
     if (angleDiff < 0.2) {
-      if (!this.isAiming) {
+      // Any movement or meaningful turn after aiming began invalidates that
+      // aim period. Do not let the timer mature while the bot is repositioning.
+      if (!this.isAiming || this.entity.lastMoveOrTurn > this.aimStartTime) {
         this.isAiming = true;
         this.aimStartTime = now;
       }

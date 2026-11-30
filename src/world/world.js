@@ -480,6 +480,8 @@ export class World {
     player.suppression = 0;
     player.recoil = 0;
     player.isReloading = false;
+    player.reloadEndTime = 0;
+    player.reloadToken++;
     player.currentBurstId = null;
     player.gx = SAFE_ZONE.gx;
     player.gy = SAFE_ZONE.gy;
@@ -514,6 +516,9 @@ export class World {
       bot.botBrain.lastBurstEndTime = 0;
       bot.currentBurstId = null;
       bot.isReloading = false;
+      bot.reloadEndTime = 0;
+      bot.reloadToken++;
+      if (bot.botBrain) bot.botBrain.lastPublishedAllyAction = null;
       bot.recoil = 0;
       bot.suppression = 0;
       bot.lastShotTime = 0;
@@ -551,17 +556,24 @@ export class World {
   collectPOILoot(poi, entity) {
     if (!entity.isPlayer) return;
     const items = poi.data.items || [];
+    const remainingItems = [];
     for (const item of items) {
       const def = CONSUMABLE_ITEMS[item.id] || WEAPONS[item.id] || ARMOR_ITEMS[item.id];
-      if (!def) continue;
+      if (!def) {
+        // Preserve unrecognized items rather than silently deleting them.
+        remainingItems.push(item);
+        continue;
+      }
       const ok = entity.inventory.addToGrid({ id: item.id, weight: def.weight || 0.5 });
       if (ok) {
         this.eventBus.emit('hud:message', t('msg.pickedUp', { name: t(def.nameKey), count: 1 }));
       } else {
+        remainingItems.push(item);
         this.eventBus.emit('hud:message', t('msg.inventoryFull'));
       }
     }
-    this.poiManager.markDepleted(poi);
+    poi.data.items = remainingItems;
+    if (remainingItems.length === 0) this.poiManager.markDepleted(poi);
   }
 
   handleClick(gx, gy) {
@@ -683,6 +695,7 @@ export class World {
         inventory: e.inventory.serialize(),
         currentWeaponId: e.currentWeaponId,
         currentAmmo: e.currentAmmo,
+        weaponAmmo: { ...e.weaponAmmo },
         facingAngle: e.facingAngle,
         activeWeaponSlot: e.activeWeaponSlot
       });
@@ -695,8 +708,9 @@ export class World {
     const saved = this.sectorStates.get(sectorId);
     if (!saved) return;
 
-    this.poiManager.deserialize(saved.pois.filter((p) => p.sectorId === sectorId));
+    this.poiManager.deserialize((saved.pois || []).filter((p) => p.sectorId === sectorId));
 
+    const pendingBots = [];
     for (const b of saved.bots) {
       const profile = BOT_PROFILES[b.profileId] || BOT_PROFILES.assault;
 
@@ -707,7 +721,8 @@ export class World {
         spawnPos = this.findFreeSpawnCell(sectorId);
       }
       if (!spawnPos) {
-        console.warn('[World] restoreSectorState: no free spawn for bot', b.id);
+        console.warn('[World] restoreSectorState: no free spawn for bot; keeping it pending', b.id);
+        pendingBots.push(b);
         continue;
       }
 
@@ -717,6 +732,8 @@ export class World {
       if (b.inventory) bot.inventory = Inventory.deserialize(b.inventory);
       if (b.currentWeaponId) bot.currentWeaponId = b.currentWeaponId;
       if (b.currentAmmo !== undefined) bot.currentAmmo = b.currentAmmo;
+      if (b.weaponAmmo) bot.weaponAmmo = { ...b.weaponAmmo };
+      else if (bot.currentWeaponId) bot.weaponAmmo[bot.currentWeaponId] = bot.currentAmmo;
       if (b.facingAngle !== undefined) bot.facingAngle = b.facingAngle;
       if (b.activeWeaponSlot) bot.activeWeaponSlot = b.activeWeaponSlot;
 
@@ -728,7 +745,11 @@ export class World {
       this.eventBus.emit('entity:spawned', bot);
     }
 
-    this.sectorStates.delete(sectorId);
+    if (pendingBots.length > 0) {
+      this.sectorStates.set(sectorId, { bots: pendingBots, pois: saved.pois || [] });
+    } else {
+      this.sectorStates.delete(sectorId);
+    }
   }
 
   update(dt, now) {
@@ -797,6 +818,7 @@ export class World {
         inventory: e.inventory.serialize(),
         currentWeaponId: e.currentWeaponId,
         currentAmmo: e.currentAmmo,
+        weaponAmmo: { ...e.weaponAmmo },
         facingAngle: e.facingAngle,
         activeWeaponSlot: e.activeWeaponSlot
       });
@@ -842,6 +864,8 @@ export class World {
       this.player.activeWeaponSlot = p.activeWeaponSlot;
       this.player.currentWeaponId = p.currentWeaponId;
       this.player.currentAmmo = p.currentAmmo;
+      this.player.weaponAmmo = p.weaponAmmo ? { ...p.weaponAmmo } : {};
+      if (!p.weaponAmmo && p.currentWeaponId) this.player.weaponAmmo[p.currentWeaponId] = p.currentAmmo;
       this.player.facingAngle = p.facingAngle;
       this.player.xp = p.xp;
       this.player.level = p.level;

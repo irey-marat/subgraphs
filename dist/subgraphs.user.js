@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gwars.io -- subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-11-27
+// @version      2026-11-30
 // @description  Subgraphs/Недографы. Игра, основанная на gwars.io
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -47,8 +47,14 @@
         }
         const tx = this.db.transaction(store, "readonly");
         const req = tx.objectStore(store).get(key);
-        req.onsuccess = () => resolve(req.result);
+        let result;
+        req.onsuccess = () => {
+          result = req.result;
+        };
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read transaction aborted"));
       });
     }
     async put(store, key, value) {
@@ -59,8 +65,10 @@
         }
         const tx = this.db.transaction(store, "readwrite");
         const req = tx.objectStore(store).put(value, key);
-        req.onsuccess = () => resolve();
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB write transaction aborted"));
       });
     }
     async getAll(store) {
@@ -75,8 +83,14 @@
         }
         const tx = this.db.transaction(store, "readonly");
         const req = tx.objectStore(store).getAll();
-        req.onsuccess = () => resolve(req.result || []);
+        let result = [];
+        req.onsuccess = () => {
+          result = req.result || [];
+        };
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read transaction aborted"));
       });
     }
     async getAllKeys(store) {
@@ -91,8 +105,14 @@
         }
         const tx = this.db.transaction(store, "readonly");
         const req = tx.objectStore(store).getAllKeys();
-        req.onsuccess = () => resolve(req.result || []);
+        let result = [];
+        req.onsuccess = () => {
+          result = req.result || [];
+        };
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB read transaction aborted"));
       });
     }
     async clear(store) {
@@ -107,8 +127,10 @@
         }
         const tx = this.db.transaction(store, "readwrite");
         const req = tx.objectStore(store).clear();
-        req.onsuccess = () => resolve();
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB clear transaction aborted"));
       });
     }
     async delete(store, key) {
@@ -119,8 +141,10 @@
         }
         const tx = this.db.transaction(store, "readwrite");
         const req = tx.objectStore(store).delete(key);
-        req.onsuccess = () => resolve();
         req.onerror = () => reject(req.error);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error || req.error);
+        tx.onabort = () => reject(tx.error || new Error("IndexedDB delete transaction aborted"));
       });
     }
     async clearAll() {
@@ -397,6 +421,7 @@
       aimTime: 250,
       movementPenalty: 0.75,
       firstShotMultiplier: 1.05,
+      pelletSpread: 0.38,
       recoveryDelay: 200,
       bloomPerShot: 0.06,
       bloomMax: 0.55,
@@ -882,12 +907,14 @@
     hasLineOfSight(x0, y0, x1, y1) {
       const cells = this.getLineCells(x0, y0, x1, y1);
       const processed = /* @__PURE__ */ new Set();
+      let visionObstruction = 0;
       for (let i = 1; i < cells.length - 1; i++) {
         const cell = cells[i];
         const obs = this.getObstacleAtCell(cell.x, cell.y);
         if (obs && !processed.has(obs.id)) {
           processed.add(obs.id);
-          if (obs.visionBlock >= 1) return false;
+          visionObstruction += Math.max(0, obs.visionBlock || 0);
+          if (visionObstruction >= 1) return false;
         }
         if (this.world && this.world.isSmokeAt && this.world.isSmokeAt(cell.x, cell.y)) {
           return false;
@@ -1025,10 +1052,7 @@
     MIN_VELOCITY_MPS: 30,
     LOS_CACHE_TTL_MS: 100,
     LOS_CACHE_MAX_SIZE: 500,
-    VISUAL_SPEED_CELLS_PER_FRAME: 0.4,
-    RICOCHET_MAX_ANGLE_DEG: 60,
-    RICOCHET_ENERGY_LOSS_BASE: 0.15,
-    RICOCHET_ANGLE_RANDOM_DEG: 10
+    VISUAL_SPEED_CELLS_PER_FRAME: 0.2
   };
   class LOSCache {
     constructor() {
@@ -1822,6 +1846,8 @@
   const BOT_GRENADE_RANGE = 5;
   const BOT_MEDKIT_THRESHOLD = 0.35;
   const BOT_GRENADE_COOLDOWN_MS = 8e3;
+  const LOST_TARGET_SEARCH_MS = 3e3;
+  const LOST_TARGET_PATROL_MS = 8e3;
   const LOST_TARGET_SEARCH_RADIUS = 3;
   const ROCKET_TRAJECTORY_CHECK_CELLS = 3;
   const ROCKET_OBSTACLE_THRESHOLD = 0.3;
@@ -1903,6 +1929,7 @@
       this.lastMedkitTime = 0;
       this.holdFireUntil = 0;
       this.lastSuppressiveFireTime = 0;
+      this.suppressiveAimStartTime = 0;
       this.isAiming = false;
       this.aimStartTime = 0;
       this.tempMoveTarget = null;
@@ -1910,6 +1937,7 @@
       this.pendingMoveRequest = null;
       this.lastMoveRequestTime = 0;
       this.lastSentSpottedTime = 0;
+      this.lastPublishedAllyAction = null;
       this.lastSentPlayerPos = null;
       this.lastReceivedMsgIds = /* @__PURE__ */ new Set();
       this.radioQueue = [];
@@ -1922,6 +1950,7 @@
       this.searchTargetPos = null;
       this.wasInCombat = false;
       this.wasPlayerVisible = false;
+      this.wasLowHealth = false;
       this.generatePatrolRoute();
     }
     logEvent(type, data, customTtl) {
@@ -1945,11 +1974,17 @@
       this.memoryLog = this.memoryLog.filter((e) => now - e.time < e.ttl);
     }
     publishAllyAction(type, data) {
+      const now = performance.now();
+      const previous = this.lastPublishedAllyAction;
+      const sameType = previous && previous.type === type;
+      const sameData = previous && JSON.stringify(previous.data) === JSON.stringify(data || {});
+      const movedEnough = previous && data && previous.data && data.gx !== void 0 && data.gy !== void 0 && previous.data.gx !== void 0 && previous.data.gy !== void 0 && Math.max(Math.abs(data.gx - previous.data.gx), Math.abs(data.gy - previous.data.gy)) >= 2;
+      if (sameType && sameData && now - previous.time < 3e3) return;
+      if (sameType && !sameData && !movedEnough && now - previous.time < 1500) return;
+      this.lastPublishedAllyAction = { type, data: data || {}, time: now };
       this.logEvent("ally_action", { type, data });
       const gm = this.getGroupManager();
-      if (gm) {
-        gm.logGroupAction(this.entity, type, data);
-      }
+      if (gm) gm.logGroupAction(this.entity, type, data);
     }
     readContext() {
       const now = performance.now();
@@ -1984,28 +2019,28 @@
       const gm = this.getGroupManager();
       if (gm) {
         const groupActions = gm.getGroupActions(this.entity);
-        if (groupActions.length > 0) {
-          const recent = groupActions[groupActions.length - 1];
-          if (recent && recent.botId !== this.entity.id) {
-            ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
-          }
+        const recent = groupActions.slice().reverse().find((action) => action.botId !== this.entity.id);
+        if (recent) {
+          ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
         }
       }
       return ctx;
     }
     serializeState() {
+      const now = performance.now();
+      const ageOf = (time) => time ? Math.max(0, now - time) : null;
       return {
         state: this.state,
         currentIntent: this.currentIntent,
-        intentStartTime: this.intentStartTime,
-        intentExpiry: this.intentExpiry,
-        lastIntentChange: this.lastIntentChange,
+        intentStartAgeMs: ageOf(this.intentStartTime),
+        intentExpiryRemainingMs: this.intentExpiry ? Math.max(0, this.intentExpiry - now) : 0,
+        lastIntentChangeAgeMs: ageOf(this.lastIntentChange),
         interest: this.interest,
         awareness: this.awareness,
         lastSeenPlayerPos: this.lastSeenPlayerPos ? {
           gx: this.lastSeenPlayerPos.gx,
           gy: this.lastSeenPlayerPos.gy,
-          time: this.lastSeenPlayerPos.time,
+          ageMs: ageOf(this.lastSeenPlayerPos.time),
           conf: this.lastSeenPlayerPos.conf || 0.9
         } : null,
         alertPosition: this.alertPosition,
@@ -2013,23 +2048,39 @@
         firingPosition: this.firingPosition,
         patrolRoute: this.patrolRoute ? this.patrolRoute.map((p) => ({ gx: p.gx, gy: p.gy })) : [],
         patrolIndex: this.patrolIndex,
-        lastShotTime: this.lastShotTime,
-        lastBurstEndTime: this.lastBurstEndTime,
-        lastGrenadeTime: this.lastGrenadeTime,
-        lastMedkitTime: this.lastMedkitTime,
-        memoryLog: this.memoryLog.slice(-8)
+        lastShotAgeMs: ageOf(this.lastShotTime),
+        lastBurstEndAgeMs: ageOf(this.lastBurstEndTime),
+        lastGrenadeAgeMs: ageOf(this.lastGrenadeTime),
+        lastMedkitAgeMs: ageOf(this.lastMedkitTime),
+        memoryLog: this.memoryLog.slice(-8).map((e) => {
+          const { time, ...entry } = e;
+          return { ...entry, ageMs: ageOf(time) };
+        }),
+        wasLowHealth: this.wasLowHealth
       };
     }
     deserializeState(data) {
       if (!data) return;
+      const now = performance.now();
+      const restoreAge = (age) => age === null || age === void 0 ? 0 : now - Math.max(0, age);
+      const restoreLegacyTimestamp = (time) => time === void 0 || time === null || time > now ? 0 : time;
       if (data.state) this.state = data.state;
       if (data.currentIntent) this.currentIntent = data.currentIntent;
-      if (data.intentStartTime !== void 0) this.intentStartTime = data.intentStartTime;
-      if (data.intentExpiry !== void 0) this.intentExpiry = data.intentExpiry;
-      if (data.lastIntentChange !== void 0) this.lastIntentChange = data.lastIntentChange;
+      if (data.intentStartAgeMs !== void 0) this.intentStartTime = restoreAge(data.intentStartAgeMs);
+      else if (data.intentStartTime !== void 0) this.intentStartTime = restoreLegacyTimestamp(data.intentStartTime);
+      if (data.intentExpiryRemainingMs !== void 0) this.intentExpiry = now + Math.max(0, data.intentExpiryRemainingMs);
+      else if (data.intentExpiry !== void 0) this.intentExpiry = restoreLegacyTimestamp(data.intentExpiry);
+      if (data.lastIntentChangeAgeMs !== void 0) this.lastIntentChange = restoreAge(data.lastIntentChangeAgeMs);
+      else if (data.lastIntentChange !== void 0) this.lastIntentChange = restoreLegacyTimestamp(data.lastIntentChange);
       if (data.interest !== void 0) this.interest = data.interest;
       if (data.awareness !== void 0) this.awareness = data.awareness;
-      if (data.lastSeenPlayerPos) this.lastSeenPlayerPos = data.lastSeenPlayerPos;
+      if (data.lastSeenPlayerPos) {
+        const pos = { ...data.lastSeenPlayerPos };
+        if (pos.ageMs !== void 0) pos.time = restoreAge(pos.ageMs);
+        else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : pos.time || now;
+        delete pos.ageMs;
+        this.lastSeenPlayerPos = pos;
+      }
       if (data.alertPosition) this.alertPosition = data.alertPosition;
       if (data.coverPosition) this.coverPosition = data.coverPosition;
       if (data.firingPosition) this.firingPosition = data.firingPosition;
@@ -2037,11 +2088,23 @@
         this.patrolRoute = data.patrolRoute;
       }
       if (data.patrolIndex !== void 0) this.patrolIndex = data.patrolIndex;
-      if (data.lastShotTime !== void 0) this.lastShotTime = data.lastShotTime;
-      if (data.lastBurstEndTime !== void 0) this.lastBurstEndTime = data.lastBurstEndTime;
-      if (data.lastGrenadeTime !== void 0) this.lastGrenadeTime = data.lastGrenadeTime;
-      if (data.lastMedkitTime !== void 0) this.lastMedkitTime = data.lastMedkitTime;
-      if (Array.isArray(data.memoryLog)) this.memoryLog = data.memoryLog;
+      if (data.lastShotAgeMs !== void 0) this.lastShotTime = restoreAge(data.lastShotAgeMs);
+      else if (data.lastShotTime !== void 0) this.lastShotTime = restoreLegacyTimestamp(data.lastShotTime);
+      if (data.lastBurstEndAgeMs !== void 0) this.lastBurstEndTime = restoreAge(data.lastBurstEndAgeMs);
+      else if (data.lastBurstEndTime !== void 0) this.lastBurstEndTime = restoreLegacyTimestamp(data.lastBurstEndTime);
+      if (data.lastGrenadeAgeMs !== void 0) this.lastGrenadeTime = restoreAge(data.lastGrenadeAgeMs);
+      else if (data.lastGrenadeTime !== void 0) this.lastGrenadeTime = restoreLegacyTimestamp(data.lastGrenadeTime);
+      if (data.lastMedkitAgeMs !== void 0) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
+      else if (data.lastMedkitTime !== void 0) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
+      if (Array.isArray(data.memoryLog)) {
+        this.memoryLog = data.memoryLog.map((e) => {
+          if (e.ageMs !== void 0) return { ...e, time: restoreAge(e.ageMs) };
+          const legacyTime = e.time;
+          return { ...e, time: legacyTime > now ? now - (e.ttl || 8e3) - 1 : legacyTime };
+        });
+      }
+      if (data.wasLowHealth !== void 0) this.wasLowHealth = data.wasLowHealth;
+      else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
     }
     getThinkInterval() {
       if (this.state === AI_STATE.COMBAT) {
@@ -2058,8 +2121,8 @@
     getAimDelay() {
       const weapon = this.entity.getActiveWeapon();
       const weaponAimTime = weapon ? weapon.aimTime || 250 : 250;
-      const discipline = this.personality.discipline || 0.5;
-      const accuracySkill = this.personality.accuracySkill || 0.5;
+      const discipline = this.personality.discipline ?? 0.5;
+      const accuracySkill = this.personality.accuracySkill ?? 0.5;
       let delay = weaponAimTime + 200 - discipline * 100 - accuracySkill * 100;
       delay = Math.max(AI_CONFIG.AIMING_DELAY_MIN_MS, Math.min(AI_CONFIG.AIMING_DELAY_MAX_MS, delay));
       return delay;
@@ -2236,11 +2299,11 @@
       if (situation.suppression > 0.55 || situation.hpPercent < 0.35) {
         scores[INTENT.FALL_BACK] += 50 + p.caution * 40;
       }
-      if (situation.lastSeenAge < 3 && !hasLOS) {
+      if (situation.lastSeenAge < LOST_TARGET_SEARCH_MS && !hasLOS) {
         scores[INTENT.SEARCH] += 35 + p.aggression * 15;
         scores[INTENT.HOLD] += 10 * p.discipline;
       }
-      if (situation.lastSeenAge > 8) {
+      if (situation.lastSeenAge > LOST_TARGET_PATROL_MS) {
         scores[INTENT.PATROL] += 30;
       }
       if (situation.awarenessState === "patrol") {
@@ -2953,12 +3016,12 @@
       if (gm && !gm.canShoot(this.entity, player.gx, player.gy, now)) {
         return;
       }
-      this.lastShotTime = now;
       const lead = this.getLeadTarget(player);
       const targetGx = lead ? lead.gx : player.gx;
       const targetGy = lead ? lead.gy : player.gy;
+      if (!this.entity.shoot(targetGx, targetGy)) return;
+      this.lastShotTime = now;
       this.logEvent("shot_fired", { fromGx: this.entity.gx, fromGy: this.entity.gy, tx: targetGx, ty: targetGy });
-      this.entity.shoot(targetGx, targetGy);
     }
     trySuppressiveFire(now) {
       if (now - this.lastSuppressiveFireTime < SUPPRESSIVE_FIRE_COOLDOWN_MS) return false;
@@ -2973,15 +3036,30 @@
       if (now - this.lastShotTime < weapon.fireRate) return false;
       const friendly = this.isFriendlyInLine(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
       if (friendly) return false;
-      this.lastSuppressiveFireTime = now;
-      this.lastShotTime = now;
+      const targetGx = this.lastSeenPlayerPos.gx;
+      const targetGy = this.lastSeenPlayerPos.gy;
+      this.entity.smoothFaceTarget(targetGx, targetGy, now);
+      this.entity.updateSpriteRotation();
+      const dx = targetGx - this.entity.gx;
+      const dy = targetGy - this.entity.gy;
+      const targetAngle = Math.atan2(dy, dx);
+      let angleDiff = targetAngle - this.entity.facingAngle;
+      angleDiff = Math.abs(Math.atan2(Math.sin(angleDiff), Math.cos(angleDiff)));
+      if (angleDiff >= 0.25) {
+        this.suppressiveAimStartTime = 0;
+        return false;
+      }
+      if (!this.suppressiveAimStartTime || this.entity.lastMoveOrTurn > this.suppressiveAimStartTime) {
+        this.suppressiveAimStartTime = now;
+        return false;
+      }
+      if (now - this.suppressiveAimStartTime < 350) return false;
       const offsetX = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
       const offsetY = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
-      const targetGx = this.lastSeenPlayerPos.gx + offsetX;
-      const targetGy = this.lastSeenPlayerPos.gy + offsetY;
-      this.entity.faceTarget(targetGx, targetGy);
-      this.entity.updateSpriteRotation();
-      this.entity.shoot(targetGx, targetGy);
+      if (!this.entity.shoot(targetGx + offsetX, targetGy + offsetY)) return false;
+      this.lastSuppressiveFireTime = now;
+      this.lastShotTime = now;
+      this.suppressiveAimStartTime = 0;
       return true;
     }
     findBestPOI() {
@@ -3015,9 +3093,12 @@
       this.updateInterest(now);
       this.updateAwareness(now);
       const situation = this.assessSituation(now);
-      const criticalChange = this.state === AI_STATE.COMBAT && !this.wasInCombat || situation.hpPercent < 0.2 || situation.playerVisible && !this.wasPlayerVisible;
+      const isLowHealth = situation.hpPercent < 0.2;
+      const enteredLowHealth = isLowHealth && !this.wasLowHealth;
+      const criticalChange = this.state === AI_STATE.COMBAT && !this.wasInCombat || enteredLowHealth || situation.playerVisible && !this.wasPlayerVisible;
       this.wasInCombat = this.state === AI_STATE.COMBAT;
       this.wasPlayerVisible = situation.playerVisible;
+      this.wasLowHealth = isLowHealth;
       const newIntent = this.chooseIntent(situation, now);
       if (criticalChange) {
         this.forceIntent(newIntent, now);
@@ -3225,7 +3306,7 @@
       let angleDiff = Math.abs(angle - this.entity.facingAngle);
       angleDiff = Math.min(angleDiff, Math.PI * 2 - angleDiff);
       if (angleDiff < 0.2) {
-        if (!this.isAiming) {
+        if (!this.isAiming || this.entity.lastMoveOrTurn > this.aimStartTime) {
           this.isAiming = true;
           this.aimStartTime = now;
         }
@@ -3560,13 +3641,15 @@
       this.spriteElement = null;
       this.hpBarElement = null;
       this.facingAngle = 0;
-      this.lastTurnTime = 0;
-      this.lastMoveOrTurn = 0;
+      this.lastTurnTime = performance.now();
+      this.lastMoveOrTurn = this.lastTurnTime;
       this.activeWeaponSlot = "primary";
       this.currentWeaponId = null;
       this.currentAmmo = 0;
+      this.weaponAmmo = {};
       this.isReloading = false;
       this.reloadEndTime = 0;
+      this.reloadToken = 0;
       this.lastShotTime = 0;
       this.recoil = 0;
       this.suppression = 0;
@@ -3591,8 +3674,13 @@
       const weapon = WEAPONS[weaponId];
       if (!weapon) return false;
       this.currentWeaponId = weaponId;
-      this.inventory.equip(weapon.slot, { id: weaponId, weight: weapon.weight });
+      const inventorySlot = weapon.slot === "primary" ? "weapon" : weapon.slot;
+      this.inventory.equip(inventorySlot, { id: weaponId, weight: weapon.weight });
       this.currentAmmo = weapon.magazineSize;
+      this.weaponAmmo[weaponId] = this.currentAmmo;
+      this.reloadToken++;
+      this.isReloading = false;
+      this.reloadEndTime = 0;
       return true;
     }
     switchWeaponSlot() {
@@ -3602,10 +3690,14 @@
       if (!item) return false;
       const weapon = WEAPONS[item.id];
       if (!weapon) return false;
+      if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
+      this.reloadToken++;
       this.activeWeaponSlot = targetSlot;
       this.currentWeaponId = item.id;
-      this.currentAmmo = weapon.magazineSize;
+      this.currentAmmo = this.weaponAmmo[item.id] !== void 0 ? this.weaponAmmo[item.id] : weapon.magazineSize;
+      this.weaponAmmo[item.id] = this.currentAmmo;
       this.isReloading = false;
+      this.reloadEndTime = 0;
       this.currentBurstId = null;
       this.bloom = 0;
       return true;
@@ -3624,14 +3716,31 @@
     faceTarget(targetGx, targetGy) {
       const dx = targetGx - this.gx;
       const dy = targetGy - this.gy;
-      if (dx !== 0 || dy !== 0) {
-        this.facingAngle = Math.atan2(dy, dx);
+      if (dx === 0 && dy === 0) return;
+      const targetAngle = Math.atan2(dy, dx);
+      let angleDelta = targetAngle - this.facingAngle;
+      angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
+      if (Math.abs(angleDelta) > 0.015) {
+        this.facingAngle = targetAngle;
         this.lastMoveOrTurn = performance.now();
       }
     }
     smoothFaceTarget(targetGx, targetGy, now) {
-      if (now - this.lastTurnTime < BOT_TURN_DELAY_MS) return;
-      this.faceTarget(targetGx, targetGy);
+      const dx = targetGx - this.gx;
+      const dy = targetGy - this.gy;
+      if (dx === 0 && dy === 0) return;
+      const elapsed = now - this.lastTurnTime;
+      if (elapsed < BOT_TURN_DELAY_MS) return;
+      const targetAngle = Math.atan2(dy, dx);
+      let angleDelta = targetAngle - this.facingAngle;
+      angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
+      const maxTurn = 3 * Math.min(elapsed / 1e3, 0.3);
+      const turn = Math.max(-maxTurn, Math.min(maxTurn, angleDelta));
+      if (Math.abs(turn) > 0.015) {
+        this.facingAngle += turn;
+        this.facingAngle = Math.atan2(Math.sin(this.facingAngle), Math.cos(this.facingAngle));
+        this.lastMoveOrTurn = now;
+      }
       this.lastTurnTime = now;
     }
     updateSpriteRotation() {
@@ -3659,6 +3768,7 @@
       const weapon = this.getActiveWeapon();
       if (!weapon) return false;
       const now = performance.now();
+      if (this.isReloading) return false;
       if (now - this.lastShotTime < weapon.fireRate) return false;
       if (this.currentAmmo <= 0) {
         this.reload();
@@ -3675,7 +3785,7 @@
       );
       if (!visible) return false;
       this.lastShotTime = now;
-      this.faceTarget(targetGx, targetGy);
+      if (this.isPlayer) this.faceTarget(targetGx, targetGy);
       this.updateSpriteRotation();
       const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
       this.world.soundManager.emitSound(this.gx, this.gy, loudness, "gunshot", this);
@@ -3726,19 +3836,22 @@
       const len = Math.hypot(dx, dy) || 1;
       const dirX = dx / len;
       const dirY = dy / len;
-      const spreadAngle = (1 - finalAccuracy) * 0.75 + this.bloom;
+      const ammo = AMMUNITION_TYPES[weapon.ammoId];
+      const pellets = ammo.pellets || 1;
+      const isShotgun = pellets > 1;
+      const spreadAngle = isShotgun ? 0 : (1 - finalAccuracy) * 0.35 + this.bloom * (weapon.recoilSpreadMultiplier || 0.5) + this.recoil * 0.08 * (weapon.recoilSpreadMultiplier || 0.5);
       const angleOffset = (Math.random() - 0.5) * spreadAngle;
       const cos = Math.cos(angleOffset);
       const sin = Math.sin(angleOffset);
       const finalDirX = dirX * cos - dirY * sin;
       const finalDirY = dirX * sin + dirY * cos;
-      const ammo = AMMUNITION_TYPES[weapon.ammoId];
-      const pellets = ammo.pellets || 1;
       for (let i = 0; i < pellets; i++) {
         let pdx = finalDirX;
         let pdy = finalDirY;
         if (pellets > 1) {
-          const pAngle = (Math.random() - 0.5) * (1 - weapon.accuracy) * 0.3;
+          const pelletSpread = weapon.pelletSpread || 0.38;
+          const stateScale = 1 + (1 - finalAccuracy) * 0.5 + this.bloom * 0.25;
+          const pAngle = (Math.random() - 0.5) * pelletSpread * stateScale;
           pdx = finalDirX * Math.cos(pAngle) - finalDirY * Math.sin(pAngle);
           pdy = finalDirX * Math.sin(pAngle) + finalDirY * Math.cos(pAngle);
         }
@@ -3755,6 +3868,7 @@
         this.world.addProjectile(proj);
       }
       this.currentAmmo--;
+      if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
       this.recoil = Math.min(weapon.maxRecoil, this.recoil + weapon.recoilPerShot);
       this.bloom = Math.min(weapon.bloomMax, this.bloom + weapon.bloomPerShot);
     }
@@ -3768,13 +3882,14 @@
       const idx = this.inventory.belt.findIndex((b) => b && b.id === itemId);
       this.inventory.belt[idx] = null;
       this.lastShotTime = now;
-      this.faceTarget(targetGx, targetGy);
+      if (this.isPlayer) this.faceTarget(targetGx, targetGy);
       this.updateSpriteRotation();
       const grenade = {
         itemId,
         targetGx,
         targetGy,
         fuseTime: 1500,
+        travelTime: Math.max(200, Math.round(Math.hypot(targetGx - this.gx, targetGy - this.gy) / 8 * 1e3)),
         throwTime: now,
         startGx: this.gx,
         startGy: this.gy
@@ -3803,9 +3918,12 @@
       this.isReloading = true;
       this.reloadEndTime = performance.now() + weapon.reloadTime;
       const self = this;
+      const weaponId = this.currentWeaponId;
+      const token = ++this.reloadToken;
       this.world.taskQueue.schedule(weapon.reloadTime, () => {
-        if (!self.isAlive) return;
+        if (!self.isAlive || self.reloadToken !== token || self.currentWeaponId !== weaponId) return;
         self.currentAmmo = weapon.magazineSize;
+        self.weaponAmmo[weaponId] = self.currentAmmo;
         self.isReloading = false;
         self.reloadEndTime = 0;
       });
@@ -3873,6 +3991,7 @@
         activeWeaponSlot: this.activeWeaponSlot,
         currentWeaponId: this.currentWeaponId,
         currentAmmo: this.currentAmmo,
+        weaponAmmo: { ...this.weaponAmmo },
         facingAngle: this.facingAngle,
         xp: this.xp,
         level: this.level,
@@ -3911,6 +4030,7 @@
         this.createdAt = performance.now();
         this.alive = true;
         this.element = null;
+        this.visualHeightPx = 0;
         this.suppressedCells = /* @__PURE__ */ new Set();
         this.ricochetCount = 0;
         return;
@@ -3931,6 +4051,7 @@
       this.createdAt = performance.now();
       this.alive = true;
       this.element = null;
+      this.visualHeightPx = 0;
       this.suppressedCells = /* @__PURE__ */ new Set();
       this.ricochetCount = 0;
     }
@@ -3949,87 +4070,71 @@
         if (this.isRocket) this.detonate(this.wx, this.wy);
         return false;
       }
-      const stepCells = this.velocityPx * dt / CELL_SIZE;
+      if (dt <= 0) return true;
+      const remainingRange = Math.max(0, this.maxCells - this.traveledCells);
+      if (remainingRange <= 0) {
+        if (this.isRocket) this.detonate(this.wx, this.wy);
+        return false;
+      }
+      const stepCells = Math.min(this.velocityPx * dt / CELL_SIZE, remainingRange);
+      if (stepCells <= 0) return true;
       const nx = this.wx + this.dirX * stepCells;
       const ny = this.wy + this.dirY * stepCells;
-      this.E *= 1 - this.ammo.dragPerCell * stepCells;
-      const cellX = Math.floor(nx);
-      const cellY = Math.floor(ny);
+      this.E *= Math.max(0, 1 - this.ammo.dragPerCell * stepCells);
       const grid = this.world.grid;
-      const obs = grid.getObstacleAtCell(cellX, cellY);
-      if (obs && obs.obstacleResistance > 0) {
-        if (this.isRocket) {
-          this.detonate(nx, ny);
+      const startCellX = Math.floor(this.wx);
+      const startCellY = Math.floor(this.wy);
+      const endCellX = Math.floor(nx);
+      const endCellY = Math.floor(ny);
+      const traversed = grid.getLineCells(startCellX, startCellY, endCellX, endCellY);
+      const cells = traversed.length > 1 ? traversed.slice(1) : traversed;
+      const processedObstacles = /* @__PURE__ */ new Set();
+      for (const cell of cells) {
+        const cellX = cell.x;
+        const cellY = cell.y;
+        const obs = grid.getObstacleAtCell(cellX, cellY);
+        if (obs && obs.obstacleResistance > 0 && !processedObstacles.has(obs.id)) {
+          processedObstacles.add(obs.id);
+          if (this.isRocket) {
+            this.detonate(cellX + 0.5, cellY + 0.5);
+            return false;
+          }
+          const ricochetResult = this.tryRicochet(obs);
+          if (ricochetResult === "ricochet") {
+            this.wx = nx;
+            this.wy = ny;
+            this.traveledCells += stepCells;
+            return true;
+          }
+          if (ricochetResult === "absorbed") return false;
+          const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
+          const penMm = this.penetrationMm();
+          if (penMm < resMm) {
+            this.E *= 1 - resMm / Math.max(penMm, 0.01);
+          } else {
+            this.E *= 1 - resMm / Math.max(penMm, 0.01) * 0.3;
+          }
+          if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
+        }
+        const target = this.world.checkHit(cellX, cellY, this.owner);
+        if (target) {
+          if (this.isRocket) this.detonate(cellX + 0.5, cellY + 0.5, target);
+          else this.applyDamage(target);
           return false;
         }
-        const ricochetResult = this.tryRicochet(obs);
-        if (ricochetResult === "ricochet") {
-          this.wx = nx;
-          this.wy = ny;
-          this.traveledCells += stepCells;
-          return true;
-        }
-        if (ricochetResult === "absorbed") {
-          return false;
-        }
-        const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
-        const penMm = this.penetrationMm();
-        if (penMm < resMm) {
-          this.E *= 1 - resMm / Math.max(penMm, 0.01);
-        } else {
-          this.E *= 1 - resMm / penMm * 0.3;
-        }
-        if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
-      }
-      const target = this.world.checkHit(cellX, cellY, this.owner);
-      if (target) {
-        if (this.isRocket) this.detonate(nx, ny, target);
-        else this.applyDamage(target);
-        return false;
-      }
-      this.applyFlybySuppression(cellX, cellY);
-      if (this.traveledCells >= this.maxCells) {
-        if (this.isRocket) this.detonate(nx, ny);
-        return false;
+        this.applyFlybySuppression(cellX, cellY);
       }
       this.wx = nx;
       this.wy = ny;
       this.traveledCells += stepCells;
+      if (this.traveledCells >= this.maxCells) {
+        if (this.isRocket) this.detonate(nx, ny);
+        return false;
+      }
       return true;
     }
     tryRicochet(obs) {
-      if (!obs.material) return "none";
-      if (this.ricochetCount >= 2) return "none";
-      const material = obs.material;
-      -(this.dirX * -this.dirX + this.dirY * -this.dirY);
-      const normalX = -this.dirX;
-      const normalY = -this.dirY;
-      const cosAngle = Math.max(-1, Math.min(1, -(this.dirX * normalX + this.dirY * normalY)));
-      const angleRad = Math.acos(cosAngle);
-      const maxAngleRad = BALLISTICS.RICOCHET_MAX_ANGLE_DEG * Math.PI / 180;
-      if (angleRad > maxAngleRad) return "none";
-      const chance = material.ricochetChance * (1 - angleRad / maxAngleRad);
-      if (Math.random() >= chance) return "none";
-      const energyLoss = BALLISTICS.RICOCHET_ENERGY_LOSS_BASE + material.ricochetEnergyLoss;
-      this.E *= Math.max(0.1, 1 - energyLoss);
-      if (this.E < BALLISTICS.MIN_ENERGY_J) return "absorbed";
-      const dotDirNormal = this.dirX * normalX + this.dirY * normalY;
-      let rx = this.dirX - 2 * dotDirNormal * normalX;
-      let ry = this.dirY - 2 * dotDirNormal * normalY;
-      const randomRad = (Math.random() - 0.5) * 2 * (BALLISTICS.RICOCHET_ANGLE_RANDOM_DEG * Math.PI / 180);
-      const cosR = Math.cos(randomRad);
-      const sinR = Math.sin(randomRad);
-      const finalX = rx * cosR - ry * sinR;
-      const finalY = rx * sinR + ry * cosR;
-      const len = Math.hypot(finalX, finalY) || 1;
-      this.dirX = finalX / len;
-      this.dirY = finalY / len;
-      this.ricochetCount++;
-      this.velocityPx *= Math.sqrt(Math.max(0, this.E / this.E0)) / Math.max(0.01, this.velocityPx / (this.v0 * CELL_SIZE));
-      const physicalSpeedPx = Math.sqrt(2 * this.E / this.massKg) * CELL_SIZE;
-      const maxVisualSpeedPx = BALLISTICS.VISUAL_SPEED_CELLS_PER_FRAME * CELL_SIZE * 60;
-      this.velocityPx = Math.min(physicalSpeedPx, maxVisualSpeedPx);
-      return "ricochet";
+      return "none";
     }
     applyFlybySuppression(cellX, cellY) {
       const key = cellX + "," + cellY;
@@ -4056,9 +4161,11 @@
         this.grenadeExplode();
         return false;
       }
-      const t2 = Math.min(1, elapsed / g.fuseTime);
+      const flightTime = Math.max(1, g.travelTime || g.fuseTime);
+      const t2 = Math.min(1, elapsed / flightTime);
       this.wx = g.startGx + 0.5 + (g.targetGx - g.startGx) * t2;
       this.wy = g.startGy + 0.5 + (g.targetGy - g.startGy) * t2;
+      this.visualHeightPx = Math.sin(Math.PI * t2) * CELL_SIZE * 0.5;
       return true;
     }
     grenadeExplode() {
@@ -4749,6 +4856,8 @@
       player.suppression = 0;
       player.recoil = 0;
       player.isReloading = false;
+      player.reloadEndTime = 0;
+      player.reloadToken++;
       player.currentBurstId = null;
       player.gx = SAFE_ZONE.gx;
       player.gy = SAFE_ZONE.gy;
@@ -4780,6 +4889,9 @@
         bot.botBrain.lastBurstEndTime = 0;
         bot.currentBurstId = null;
         bot.isReloading = false;
+        bot.reloadEndTime = 0;
+        bot.reloadToken++;
+        if (bot.botBrain) bot.botBrain.lastPublishedAllyAction = null;
         bot.recoil = 0;
         bot.suppression = 0;
         bot.lastShotTime = 0;
@@ -4815,17 +4927,23 @@
     collectPOILoot(poi, entity) {
       if (!entity.isPlayer) return;
       const items = poi.data.items || [];
+      const remainingItems = [];
       for (const item of items) {
         const def = CONSUMABLE_ITEMS[item.id] || WEAPONS[item.id] || ARMOR_ITEMS[item.id];
-        if (!def) continue;
+        if (!def) {
+          remainingItems.push(item);
+          continue;
+        }
         const ok = entity.inventory.addToGrid({ id: item.id, weight: def.weight || 0.5 });
         if (ok) {
           this.eventBus.emit("hud:message", t("msg.pickedUp", { name: t(def.nameKey), count: 1 }));
         } else {
+          remainingItems.push(item);
           this.eventBus.emit("hud:message", t("msg.inventoryFull"));
         }
       }
-      this.poiManager.markDepleted(poi);
+      poi.data.items = remainingItems;
+      if (remainingItems.length === 0) this.poiManager.markDepleted(poi);
     }
     handleClick(gx, gy) {
       if (!this.player || this.player.hp <= 0) return;
@@ -4935,6 +5053,7 @@
           inventory: e.inventory.serialize(),
           currentWeaponId: e.currentWeaponId,
           currentAmmo: e.currentAmmo,
+          weaponAmmo: { ...e.weaponAmmo },
           facingAngle: e.facingAngle,
           activeWeaponSlot: e.activeWeaponSlot
         });
@@ -4945,7 +5064,8 @@
     restoreSectorState(sectorId) {
       const saved = this.sectorStates.get(sectorId);
       if (!saved) return;
-      this.poiManager.deserialize(saved.pois.filter((p) => p.sectorId === sectorId));
+      this.poiManager.deserialize((saved.pois || []).filter((p) => p.sectorId === sectorId));
+      const pendingBots = [];
       for (const b of saved.bots) {
         const profile = BOT_PROFILES[b.profileId] || BOT_PROFILES.assault;
         let spawnPos;
@@ -4955,7 +5075,8 @@
           spawnPos = this.findFreeSpawnCell(sectorId);
         }
         if (!spawnPos) {
-          console.warn("[World] restoreSectorState: no free spawn for bot", b.id);
+          console.warn("[World] restoreSectorState: no free spawn for bot; keeping it pending", b.id);
+          pendingBots.push(b);
           continue;
         }
         const bot = new Entity({ id: b.id, type: "bot", gx: spawnPos.gx, gy: spawnPos.gy, profile, world: this });
@@ -4964,6 +5085,8 @@
         if (b.inventory) bot.inventory = Inventory.deserialize(b.inventory);
         if (b.currentWeaponId) bot.currentWeaponId = b.currentWeaponId;
         if (b.currentAmmo !== void 0) bot.currentAmmo = b.currentAmmo;
+        if (b.weaponAmmo) bot.weaponAmmo = { ...b.weaponAmmo };
+        else if (bot.currentWeaponId) bot.weaponAmmo[bot.currentWeaponId] = bot.currentAmmo;
         if (b.facingAngle !== void 0) bot.facingAngle = b.facingAngle;
         if (b.activeWeaponSlot) bot.activeWeaponSlot = b.activeWeaponSlot;
         if (bot.botBrain && b.brainState) {
@@ -4972,7 +5095,11 @@
         this.entities.set(bot.id, bot);
         this.eventBus.emit("entity:spawned", bot);
       }
-      this.sectorStates.delete(sectorId);
+      if (pendingBots.length > 0) {
+        this.sectorStates.set(sectorId, { bots: pendingBots, pois: saved.pois || [] });
+      } else {
+        this.sectorStates.delete(sectorId);
+      }
     }
     update(dt, now) {
       if (!this.player || !this.grid.sector) return;
@@ -5032,6 +5159,7 @@
           inventory: e.inventory.serialize(),
           currentWeaponId: e.currentWeaponId,
           currentAmmo: e.currentAmmo,
+          weaponAmmo: { ...e.weaponAmmo },
           facingAngle: e.facingAngle,
           activeWeaponSlot: e.activeWeaponSlot
         });
@@ -5071,6 +5199,8 @@
         this.player.activeWeaponSlot = p.activeWeaponSlot;
         this.player.currentWeaponId = p.currentWeaponId;
         this.player.currentAmmo = p.currentAmmo;
+        this.player.weaponAmmo = p.weaponAmmo ? { ...p.weaponAmmo } : {};
+        if (!p.weaponAmmo && p.currentWeaponId) this.player.weaponAmmo[p.currentWeaponId] = p.currentAmmo;
         this.player.facingAngle = p.facingAngle;
         this.player.xp = p.xp;
         this.player.level = p.level;
@@ -6520,7 +6650,7 @@
         }
         const screen = cam.toScreen(proj.wx - 0.5, proj.wy - 0.5);
         el.style.left = screen.x + CELL_SIZE / 2 - 4 + "px";
-        el.style.top = screen.y + CELL_SIZE / 2 - 4 + "px";
+        el.style.top = screen.y + CELL_SIZE / 2 - 4 - (proj.visualHeightPx || 0) + "px";
         if (!proj.isGrenade) {
           const angle = Math.atan2(proj.dirY, proj.dirX) * 180 / Math.PI;
           el.style.transform = `rotate(${angle}deg)`;

@@ -193,7 +193,7 @@ export class Renderer {
 
       const screen = cam.toScreen(proj.wx - 0.5, proj.wy - 0.5);
       el.style.left = (screen.x + CELL_SIZE / 2 - 4) + 'px';
-      el.style.top = (screen.y + CELL_SIZE / 2 - 4) + 'px';
+      el.style.top = (screen.y + CELL_SIZE / 2 - 4 - (proj.visualHeightPx || 0)) + 'px';
       if (!proj.isGrenade) {
         const angle = Math.atan2(proj.dirY, proj.dirX) * 180 / Math.PI;
         el.style.transform = `rotate(${angle}deg)`;

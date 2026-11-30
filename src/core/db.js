@@ -34,8 +34,12 @@ export class DBManager {
       if (!this.db.objectStoreNames.contains(store)) { resolve(undefined); return; }
       const tx = this.db.transaction(store, 'readonly');
       const req = tx.objectStore(store).get(key);
-      req.onsuccess = () => resolve(req.result);
+      let result;
+      req.onsuccess = () => { result = req.result; };
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB read transaction aborted'));
     });
   }
 
@@ -44,8 +48,10 @@ export class DBManager {
       if (!this.db) { reject(new Error('DB not initialized')); return; }
       const tx = this.db.transaction(store, 'readwrite');
       const req = tx.objectStore(store).put(value, key);
-      req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB write transaction aborted'));
     });
   }
 
@@ -55,8 +61,12 @@ export class DBManager {
       if (!this.db.objectStoreNames.contains(store)) { resolve([]); return; }
       const tx = this.db.transaction(store, 'readonly');
       const req = tx.objectStore(store).getAll();
-      req.onsuccess = () => resolve(req.result || []);
+      let result = [];
+      req.onsuccess = () => { result = req.result || []; };
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB read transaction aborted'));
     });
   }
 
@@ -66,8 +76,12 @@ export class DBManager {
       if (!this.db.objectStoreNames.contains(store)) { resolve([]); return; }
       const tx = this.db.transaction(store, 'readonly');
       const req = tx.objectStore(store).getAllKeys();
-      req.onsuccess = () => resolve(req.result || []);
+      let result = [];
+      req.onsuccess = () => { result = req.result || []; };
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(result);
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB read transaction aborted'));
     });
   }
 
@@ -77,8 +91,10 @@ export class DBManager {
       if (!this.db.objectStoreNames.contains(store)) { resolve(); return; }
       const tx = this.db.transaction(store, 'readwrite');
       const req = tx.objectStore(store).clear();
-      req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB clear transaction aborted'));
     });
   }
 
@@ -87,8 +103,10 @@ export class DBManager {
       if (!this.db) { reject(new Error('DB not initialized')); return; }
       const tx = this.db.transaction(store, 'readwrite');
       const req = tx.objectStore(store).delete(key);
-      req.onsuccess = () => resolve();
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || req.error);
+      tx.onabort = () => reject(tx.error || new Error('IndexedDB delete transaction aborted'));
     });
   }
 
