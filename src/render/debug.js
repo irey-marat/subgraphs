@@ -28,6 +28,8 @@ export class DebugOverlay {
     this.lastFrameTime = performance.now();
     this.fps = 60;
     this.radioLog = [];
+    this.botBubbles = new Map();
+    this.showBotBubbles = true;
     this.mount();
   }
 
@@ -51,10 +53,16 @@ export class DebugOverlay {
       <div id="debug-fps">FPS: —</div>
       <div id="debug-entities">${t('debug.entities')}: —</div>
       <div id="debug-projectiles">${t('debug.projectiles')}: —</div>
+      <label style="display:block;margin:5px 0;color:#ddd;cursor:pointer;"><input id="debug-bubbles-toggle" type="checkbox" checked> Пузырьки ботов</label>
       <hr style="margin:4px 0;border-color:#333;">
       <div id="debug-radio-log" style="font-size:10px;color:#aaa;max-height:100px;overflow-y:auto;"></div>
     `;
     document.body.appendChild(this.panel);
+    const bubbleToggle = this.panel.querySelector('#debug-bubbles-toggle');
+    if (bubbleToggle) bubbleToggle.addEventListener('change', () => {
+      this.showBotBubbles = bubbleToggle.checked;
+      this.updateBotBubbles();
+    });
 
     this.container.addEventListener('mousemove', (e) => {
       if (!this.enabled) return;
@@ -78,7 +86,11 @@ export class DebugOverlay {
     this.enabled = on;
     this.canvas.style.display = on ? 'block' : 'none';
     this.panel.style.display = on ? 'block' : 'none';
-    if (!on) this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    if (!on) {
+      this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      for (const bubble of this.botBubbles.values()) bubble.remove();
+      this.botBubbles.clear();
+    }
   }
 
   toggle() {
@@ -95,7 +107,10 @@ export class DebugOverlay {
     this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
 
     this.drawLOS();
+    this.drawGroupLinks();
     this.drawBotStates();
+    this.drawBotLOS();
+    this.updateBotBubbles();
     this.drawPOIs();
     this.drawPath();
     this.updateStats(now);
@@ -125,6 +140,91 @@ export class DebugOverlay {
     this.ctx.strokeStyle = color;
     this.ctx.lineWidth = 2;
     this.ctx.stroke();
+  }
+
+  drawGroupLinks() {
+    const gm = this.world.groupManager;
+    if (!gm) return;
+    const cam = this.world.camera;
+    for (const group of gm.groups.values()) {
+      const members = [...group.members].map(id => this.world.entities.get(id)).filter(e => e && e.isAlive && e.botBrain);
+      if (members.length < 2) continue;
+      const anchor = members[0];
+      const a = cam.toScreen(anchor.gx, anchor.gy);
+      for (let i = 1; i < members.length; i++) {
+        const b = cam.toScreen(members[i].gx, members[i].gy);
+        this.ctx.beginPath();
+        this.ctx.moveTo(a.x + CELL_SIZE / 2, a.y + CELL_SIZE / 2);
+        this.ctx.lineTo(b.x + CELL_SIZE / 2, b.y + CELL_SIZE / 2);
+        this.ctx.strokeStyle = 'rgba(80,180,255,0.28)';
+        this.ctx.setLineDash([2, 5]);
+        this.ctx.lineWidth = 1;
+        this.ctx.stroke();
+        this.ctx.setLineDash([]);
+      }
+    }
+  }
+
+
+  drawBotLOS() {
+    const player = this.world.player;
+    if (!player || !player.isAlive) return;
+    const cam = this.world.camera;
+    for (const bot of this.world.entities.values()) {
+      if (bot.isPlayer || !bot.isAlive || !bot.botBrain) continue;
+      const a = cam.toScreen(bot.gx, bot.gy);
+      const b = cam.toScreen(player.gx, player.gy);
+      const visible = this.world.grid.hasLineOfSight(bot.gx, bot.gy, player.gx, player.gy);
+      this.ctx.beginPath();
+      this.ctx.moveTo(a.x + CELL_SIZE / 2, a.y + CELL_SIZE / 2);
+      this.ctx.lineTo(b.x + CELL_SIZE / 2, b.y + CELL_SIZE / 2);
+      this.ctx.strokeStyle = visible ? 'rgba(0,255,80,0.18)' : 'rgba(255,60,60,0.14)';
+      this.ctx.lineWidth = 1;
+      this.ctx.stroke();
+    }
+  }
+
+
+  updateBotBubbles() {
+    if (!this.enabled || !this.showBotBubbles) {
+      for (const bubble of this.botBubbles.values()) bubble.style.display = 'none';
+      return;
+    }
+    const cam = this.world.camera;
+    const gm = this.world.groupManager;
+    const aliveIds = new Set();
+    const esc = (v) => String(v ?? '—').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    for (const bot of this.world.entities.values()) {
+      if (bot.isPlayer || !bot.isAlive || !bot.botBrain) continue;
+      aliveIds.add(bot.id);
+      const brain = bot.botBrain;
+      let bubble = this.botBubbles.get(bot.id);
+      if (!bubble) {
+        bubble = document.createElement('div');
+        bubble.style.cssText = 'position:absolute;z-index:101;pointer-events:none;max-width:210px;min-width:145px;padding:4px 6px;border:1px solid rgba(100,190,255,.55);border-radius:4px;background:rgba(5,12,20,.88);color:#d5e8f4;font:9px/1.35 monospace;white-space:normal;';
+        this.container.appendChild(bubble);
+        this.botBubbles.set(bot.id, bubble);
+      }
+      const screen = cam.toScreen(bot.gx, bot.gy);
+      bubble.style.display = 'block';
+      bubble.style.left = `${Math.max(2, Math.min(this.canvas.width - 215, screen.x + CELL_SIZE + 3))}px`;
+      bubble.style.top = `${Math.max(2, Math.min(this.canvas.height - 92, screen.y - 2))}px`;
+      const role = gm?.getRole(bot) || '—';
+      const group = gm?.getGroupForBot(bot);
+      const goal = brain.goal?.active?.type || (brain.goal?.suspended ? `resume:${brain.goal.suspended.goal?.type || '?'}` : '—');
+      const weapon = bot.getActiveWeapon?.();
+      const target = brain.intentTarget ? `${brain.intentTarget.gx},${brain.intentTarget.gy}` : '—';
+      const visible = this.world.grid.hasLineOfSight(bot.gx, bot.gy, this.world.player.gx, this.world.player.gy);
+      const journal = brain.journal?.entries?.slice(-2).map(e => `${e.type}${e.count > 1 ? `×${e.count}` : ''}`).join(', ') || '—';
+      const recentGroupAction = gm?.getGroupActions(bot)?.filter(a => a.botId !== bot.id).slice(-1)[0];
+      const groupAction = recentGroupAction ? `${recentGroupAction.type} #${recentGroupAction.botId}` : '—';
+      const imprint = brain.combatImprint?.active ? `${brain.combatImprint.active.severity || 'active'}` : '—';
+      const path = brain.currentPath ? `${Math.max(0, brain.currentPath.length - (brain.pathIndex || 0))} cells` : 'none';
+      bubble.innerHTML = `<b>#${esc(bot.id)} ${esc(brain.state)} / ${esc(brain.currentIntent)}</b><br>pos:${bot.gx},${bot.gy} facing:${Math.round(bot.facingAngle * 180 / Math.PI)}°<br>role:${esc(role)} group:${esc(group?.id || '—')} (${group?.members?.size || 0})<br>HP:${Math.round(bot.hp)}/${bot.maxHp} sup:${Math.round((bot.suppression||0)*100)}% interest:${Math.round(brain.interest||0)}<br>weapon:${esc(weapon?.id || '—')} ammo:${esc(bot.currentAmmo)}${bot.isReloading?' [reload]':''}<br>goal:${esc(goal)} target:${esc(target)} geomLOS:${visible?'YES':'NO'}<br>groupAction:${esc(groupAction)} imprint:${esc(imprint)}<br>path:${esc(path)}<br>recent:${esc(journal)}`;
+    }
+    for (const [id, bubble] of this.botBubbles) {
+      if (!aliveIds.has(id)) { bubble.remove(); this.botBubbles.delete(id); }
+    }
   }
 
   drawBotStates() {

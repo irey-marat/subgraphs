@@ -526,7 +526,6 @@
   const GROUP_CONFIG = {
     GROUP_RANGE: 14,
     ROLE_REASSIGN_INTERVAL_MS: 1e4,
-    MAX_FLANKERS: 1,
     MAX_SUPPRESSORS: 3,
     RESERVATION_DURATION_MS: 4e3,
     SHARED_LAST_SEEN_CONF_THRESHOLD: 0.75,
@@ -1627,41 +1626,65 @@
       const assigned = /* @__PURE__ */ new Set();
       const newGroups = /* @__PURE__ */ new Map();
       const newBotToGroup = /* @__PURE__ */ new Map();
+      const nextMemberships = [];
       for (const bot of bots) {
         if (assigned.has(bot.id)) continue;
-        const groupId = "group_" + this.nextGroupId++;
         const members = /* @__PURE__ */ new Set([bot.id]);
         assigned.add(bot.id);
         for (const other of bots) {
-          if (assigned.has(other.id)) continue;
-          if (other === bot) continue;
+          if (assigned.has(other.id) || other === bot) continue;
           const d = Math.max(Math.abs(other.gx - bot.gx), Math.abs(other.gy - bot.gy));
           if (d <= GROUP_CONFIG.GROUP_RANGE) {
             members.add(other.id);
             assigned.add(other.id);
           }
         }
-        const oldGroup = this.botToGroup.has(bot.id) ? this.groups.get(this.botToGroup.get(bot.id)) : null;
-        const group = {
+        nextMemberships.push(members);
+      }
+      const candidates = [];
+      for (let nextIndex = 0; nextIndex < nextMemberships.length; nextIndex++) {
+        const members = nextMemberships[nextIndex];
+        for (const oldGroup of this.groups.values()) {
+          let overlap = 0;
+          for (const id of members) if (oldGroup.members.has(id)) overlap++;
+          if (overlap > 0) candidates.push({ nextIndex, oldGroup, overlap });
+        }
+      }
+      candidates.sort((a, b) => b.overlap - a.overlap || a.oldGroup.id.localeCompare(b.oldGroup.id) || a.nextIndex - b.nextIndex);
+      const matchedNext = /* @__PURE__ */ new Map();
+      const usedOld = /* @__PURE__ */ new Set();
+      for (const candidate of candidates) {
+        if (matchedNext.has(candidate.nextIndex) || usedOld.has(candidate.oldGroup.id)) continue;
+        matchedNext.set(candidate.nextIndex, candidate.oldGroup);
+        usedOld.add(candidate.oldGroup.id);
+      }
+      for (let i = 0; i < nextMemberships.length; i++) {
+        const members = nextMemberships[i];
+        const oldGroup = matchedNext.get(i) || null;
+        const groupId = oldGroup?.id || "group_" + this.nextGroupId++;
+        const group = oldGroup ? {
+          ...oldGroup,
+          members,
+          roles: new Map([...oldGroup.roles].filter(([id]) => members.has(id))),
+          reservations: new Map([...oldGroup.reservations].filter(([, res]) => members.has(res.botId)))
+        } : {
           id: groupId,
           members,
-          sharedLastKnown: oldGroup ? oldGroup.sharedLastKnown : null,
-          roles: oldGroup ? oldGroup.roles : /* @__PURE__ */ new Map(),
-          reservations: oldGroup ? oldGroup.reservations : /* @__PURE__ */ new Map(),
-          actionLog: oldGroup ? oldGroup.actionLog : [],
-          lastRoleAssign: oldGroup ? oldGroup.lastRoleAssign : 0
+          sharedLastKnown: null,
+          roles: /* @__PURE__ */ new Map(),
+          reservations: /* @__PURE__ */ new Map(),
+          actionLog: [],
+          lastRoleAssign: 0
         };
         newGroups.set(groupId, group);
-        for (const memberId of members) {
-          newBotToGroup.set(memberId, groupId);
-        }
+        for (const memberId of members) newBotToGroup.set(memberId, groupId);
       }
       this.groups = newGroups;
       this.botToGroup = newBotToGroup;
       for (const group of this.groups.values()) {
         this.cleanupReservations(group, now);
         this.cleanupActionLog(group, now);
-        if (now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
+        if (group.roles.size === 0 || now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
           this.assignRoles(group, now);
           group.lastRoleAssign = now;
         }
@@ -1705,27 +1728,39 @@
         const bDist = sharedLK ? Math.max(Math.abs(b.gx - sharedLK.gx), Math.abs(b.gy - sharedLK.gy)) : 0;
         return aDist - bDist;
       });
-      let flankCount = 0;
-      let suppressCount = 0;
-      for (const bot of sorted) {
+      const scored = sorted.map((bot) => {
         const p = bot.botBrain.personality;
         const weapon = bot.getActiveWeapon();
         const weaponId = weapon ? weapon.id : "";
         const inCover = !!bot.botBrain.coverPosition;
-        let role = GROUP_ROLE.ANCHOR;
         const suppressScore = p.aggression * 1 + (weaponId === "pkm" ? 1.5 : 0) + (weaponId === "ak47" ? 0.8 : 0) + (weaponId === "ppsh41" ? 0.5 : 0) + (inCover ? 0.5 : 0);
         const flankScore = p.aggression * 0.8 + (weaponId === "saiga12" ? 1.2 : 0) + (weaponId === "ppsh41" ? 0.8 : 0) + (p.caution < 0.4 ? 0.5 : 0);
         const anchorScore = p.discipline * 1.2 + (weaponId === "svd" ? 1.2 : 0) + (inCover ? 1 : 0);
-        if (suppressScore >= flankScore && suppressScore >= anchorScore && suppressCount < GROUP_CONFIG.MAX_SUPPRESSORS) {
-          role = GROUP_ROLE.SUPPRESS;
-          suppressCount++;
-        } else if (flankScore > anchorScore && flankCount < GROUP_CONFIG.MAX_FLANKERS) {
-          role = GROUP_ROLE.FLANK;
-          flankCount++;
-        } else {
-          role = GROUP_ROLE.ANCHOR;
+        return { bot, suppressScore, flankScore, anchorScore };
+      });
+      const assigned = /* @__PURE__ */ new Set();
+      const assignBest = (scoreKey, role, candidates = scored) => {
+        const candidate = candidates.filter((entry) => !assigned.has(entry.bot.id)).sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
+        if (!candidate) return null;
+        group.roles.set(candidate.bot.id, role);
+        assigned.add(candidate.bot.id);
+        return candidate;
+      };
+      group.roles.clear();
+      assignBest("anchorScore", GROUP_ROLE.ANCHOR);
+      if (scored.length >= 3) assignBest("flankScore", GROUP_ROLE.FLANK);
+      const suppressorLimit = Math.min(
+        GROUP_CONFIG.MAX_SUPPRESSORS,
+        Math.max(0, scored.length - assigned.size)
+      );
+      for (let i = 0; i < suppressorLimit; i++) {
+        assignBest("suppressScore", GROUP_ROLE.SUPPRESS);
+      }
+      for (const entry of scored) {
+        if (!assigned.has(entry.bot.id)) {
+          group.roles.set(entry.bot.id, GROUP_ROLE.ANCHOR);
+          assigned.add(entry.bot.id);
         }
-        group.roles.set(bot.id, role);
       }
     }
     updateSharedLastKnown(group, pos) {
@@ -1843,6 +1878,173 @@
       spriteKey: "grenade_frag"
     }
   };
+  const DEFAULT_MAX_ENTRIES = 12;
+  const DEFAULT_TTL = 8e3;
+  class WorkingJournal {
+    constructor({ maxEntries = DEFAULT_MAX_ENTRIES, ttlByType = {} } = {}) {
+      this.maxEntries = maxEntries;
+      this.ttlByType = ttlByType;
+      this.entries = [];
+      this.lastPrune = 0;
+      this.nextSequence = 1;
+    }
+    add(type, data = {}, customTtl, now = performance.now()) {
+      const ttl = customTtl ?? this.ttlByType[type] ?? DEFAULT_TTL;
+      const fingerprint = this.fingerprint(type, data);
+      const existing = this.entries.find((entry2) => entry2.fingerprint === fingerprint);
+      if (existing) {
+        existing.time = now;
+        existing.ttl = ttl;
+        existing.count = (existing.count || 1) + 1;
+        existing.data = data;
+        return existing;
+      }
+      const entry = { type, time: now, data, ttl, fingerprint, sequence: this.nextSequence++, count: 1 };
+      this.entries.push(entry);
+      this.prune(now);
+      if (this.entries.length > this.maxEntries) {
+        this.entries.sort((a, b) => this.priority(b.type) - this.priority(a.type) || b.time - a.time);
+        this.entries.length = this.maxEntries;
+        this.entries.sort((a, b) => a.sequence - b.sequence);
+      }
+      return entry;
+    }
+    fingerprint(type, data) {
+      const keys = ["type", "gx", "gy", "tx", "ty", "fromGx", "fromGy", "targetId", "intent", "to", "reason"];
+      const stable = {};
+      for (const key of keys) {
+        if (data?.[key] !== void 0) stable[key] = data[key];
+        else if (data?.data?.[key] !== void 0) stable[key] = data.data[key];
+      }
+      return `${type}:${JSON.stringify(stable)}`;
+    }
+    priority(type) {
+      if (type === "damage_taken" || type === "cover_failed" || type === "target_acquired") return 4;
+      if (type === "target_lost" || type === "path_abandoned" || type === "decision_blocked") return 3;
+      if (type === "ally_action" || type === "path_planned" || type === "intent_changed") return 2;
+      return 1;
+    }
+    prune(now = performance.now()) {
+      this.entries = this.entries.filter((entry) => now - entry.time < entry.ttl);
+      this.lastPrune = now;
+      return this.entries;
+    }
+    recent(type, ageMs, now = performance.now()) {
+      return this.prune(now).filter((entry) => (!type || entry.type === type) && now - entry.time < ageMs);
+    }
+    serialize(now = performance.now(), limit = 8) {
+      return this.entries.slice(-limit).map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
+    }
+    restore(data, now = performance.now()) {
+      if (!Array.isArray(data)) return;
+      this.entries = data.map((entry) => {
+        const restored = { ...entry, time: entry.ageMs !== void 0 ? now - Math.max(0, entry.ageMs) : entry.time };
+        delete restored.ageMs;
+        if (!restored.fingerprint) restored.fingerprint = this.fingerprint(restored.type, restored.data || {});
+        if (!restored.sequence) restored.sequence = this.nextSequence++;
+        if (!restored.count) restored.count = 1;
+        return restored;
+      }).filter((entry) => entry.time !== void 0);
+      this.nextSequence = Math.max(this.nextSequence, ...this.entries.map((entry) => entry.sequence + 1), 1);
+    }
+  }
+  class PersistentGoal {
+    constructor(initial = { type: "patrol" }) {
+      this.active = initial ? { ...initial, startedAt: initial.startedAt || performance.now() } : null;
+      this.suspended = null;
+    }
+    set(goal, now = performance.now()) {
+      if (!goal || !goal.type) return false;
+      this.active = { ...goal, startedAt: now };
+      this.suspended = null;
+      return true;
+    }
+    suspend(reason, now = performance.now()) {
+      if (!this.active) return false;
+      this.suspended = { goal: this.active, reason, suspendedAt: now };
+      this.active = null;
+      return true;
+    }
+    resume(now = performance.now()) {
+      if (!this.suspended) return false;
+      this.active = { ...this.suspended.goal, resumedAt: now };
+      this.suspended = null;
+      return true;
+    }
+    clear() {
+      this.active = null;
+      this.suspended = null;
+    }
+    serialize(now = performance.now()) {
+      const serializeGoal = (goal) => {
+        if (!goal) return null;
+        const result = { ...goal };
+        result.startedAgeMs = Math.max(0, now - (goal.startedAt ?? now));
+        delete result.startedAt;
+        if (goal.resumedAt !== void 0) {
+          result.resumedAgeMs = Math.max(0, now - goal.resumedAt);
+          delete result.resumedAt;
+        }
+        return result;
+      };
+      const active = serializeGoal(this.active);
+      const suspended = this.suspended ? { ...this.suspended, suspendedAgeMs: Math.max(0, now - this.suspended.suspendedAt), goal: serializeGoal(this.suspended.goal) } : null;
+      return { active, suspended };
+    }
+    restore(data, now = performance.now()) {
+      if (!data) return;
+      const restoreGoal = (goal) => {
+        if (!goal) return null;
+        const restored = { ...goal, startedAt: now - Math.max(0, goal.startedAgeMs || 0) };
+        if (goal.resumedAgeMs !== void 0) restored.resumedAt = now - Math.max(0, goal.resumedAgeMs);
+        delete restored.startedAgeMs;
+        delete restored.resumedAgeMs;
+        return restored;
+      };
+      this.active = restoreGoal(data.active);
+      this.suspended = data.suspended ? { ...data.suspended, suspendedAt: now - Math.max(0, data.suspended.suspendedAgeMs || 0), goal: restoreGoal(data.suspended.goal) } : null;
+      if (!this.active && !this.suspended) this.active = { type: "patrol", startedAt: now };
+    }
+  }
+  const DEFAULT_TTL_MS = 15e3;
+  const MAX_IMPRINTS = 2;
+  class CombatImprint {
+    constructor({ ttlMs = DEFAULT_TTL_MS, maxEntries = MAX_IMPRINTS } = {}) {
+      this.ttlMs = ttlMs;
+      this.maxEntries = maxEntries;
+      this.entries = [];
+    }
+    record(data, now = performance.now()) {
+      if (!data || !Number.isFinite(data.gx) || !Number.isFinite(data.gy)) return null;
+      const entry = { ...data, time: now, expiresAt: now + this.ttlMs };
+      this.entries = this.entries.filter((old) => old.sectorId !== entry.sectorId || Math.max(Math.abs(old.gx - entry.gx), Math.abs(old.gy - entry.gy)) > 2);
+      this.entries.push(entry);
+      if (this.entries.length > this.maxEntries) this.entries.splice(0, this.entries.length - this.maxEntries);
+      return entry;
+    }
+    recent(now = performance.now()) {
+      this.entries = this.entries.filter((entry) => entry.expiresAt > now);
+      return this.entries;
+    }
+    shouldAvoid(gx, gy, now = performance.now(), radius = 3, sectorId = void 0) {
+      return this.recent(now).some((entry) => (sectorId === void 0 || entry.sectorId === sectorId) && Math.max(Math.abs(entry.gx - gx), Math.abs(entry.gy - gy)) <= radius);
+    }
+    serialize(now = performance.now()) {
+      return this.recent(now).map(({ time, expiresAt, ...entry }) => ({
+        ...entry,
+        ageMs: Math.max(0, now - time),
+        remainingMs: Math.max(0, expiresAt - now)
+      }));
+    }
+    restore(data, now = performance.now()) {
+      if (!Array.isArray(data)) return;
+      this.entries = data.map((entry) => ({
+        ...entry,
+        time: now - Math.max(0, entry.ageMs || 0),
+        expiresAt: now + Math.max(0, entry.remainingMs || 0)
+      })).filter((entry) => entry.expiresAt > now).slice(-this.maxEntries);
+    }
+  }
   const BOT_GRENADE_RANGE = 5;
   const BOT_MEDKIT_THRESHOLD = 0.35;
   const BOT_GRENADE_COOLDOWN_MS = 8e3;
@@ -1878,6 +2080,7 @@
     target_lost: 1e4,
     path_planned: 8e3,
     path_abandoned: 8e3,
+    path_failed: 8e3,
     position_reached: 8e3,
     shot_fired: 8e3,
     burst_finished: 8e3,
@@ -1906,8 +2109,17 @@
       this.intentTarget = null;
       this.lastIntentChange = 0;
       this.awareness = 0;
-      this.memoryLog = [];
-      this.lastLogPrune = 0;
+      this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL });
+      this.goal = new PersistentGoal({ type: "patrol" });
+      this.combatImprint = new CombatImprint();
+      this.lastCombatPosition = null;
+      Object.defineProperty(this, "memoryLog", {
+        configurable: true,
+        get: () => this.journal.entries,
+        set: (entries) => {
+          if (Array.isArray(entries)) this.journal.entries = entries;
+        }
+      });
       this.patrolRoute = [];
       this.patrolIndex = 0;
       this.patrolPauseUntil = 0;
@@ -1916,6 +2128,8 @@
       this.alertStartTime = 0;
       this.coverPosition = null;
       this.firingPosition = null;
+      this.flankPosition = null;
+      this.flankTargetAnchor = null;
       this.searchPhase = null;
       this.searchPhaseStart = 0;
       this.interest = 0;
@@ -1955,23 +2169,10 @@
     }
     logEvent(type, data, customTtl) {
       const now = performance.now();
-      const ttl = customTtl !== void 0 ? customTtl : MEMORY_TTL[type] || 8e3;
-      this.memoryLog.push({
-        type,
-        time: now,
-        data: data || {},
-        ttl
-      });
-      if (this.memoryLog.length > MEMORY_LOG_MAX) {
-        this.memoryLog.shift();
-      }
-      if (now - this.lastLogPrune > 2e3) {
-        this.pruneMemoryLog(now);
-        this.lastLogPrune = now;
-      }
+      this.journal.add(type, data || {}, customTtl, now);
     }
     pruneMemoryLog(now) {
-      this.memoryLog = this.memoryLog.filter((e) => now - e.time < e.ttl);
+      this.journal.prune(now);
     }
     publishAllyAction(type, data) {
       const now = performance.now();
@@ -1996,9 +2197,10 @@
         recentCoverFailed: [],
         recentPathPlanned: null,
         recentAllyAction: null,
+        recentAllyActions: [],
         recentDecisionBlocked: 0
       };
-      for (const e of this.memoryLog) {
+      for (const e of this.journal.entries) {
         const age = now - e.time;
         if (e.type === "intent_changed" && age < 1e4) {
           ctx.intentChangesRecent++;
@@ -2010,18 +2212,26 @@
           ctx.recentCoverFailed.push(e.data);
         } else if (e.type === "path_planned" && age < 8e3) {
           ctx.recentPathPlanned = e.data;
-        } else if (e.type === "ally_action" && age < 6e3) {
-          ctx.recentAllyAction = e.data;
-        } else if (e.type === "decision_blocked" && age < 1e4) {
+        } else if (e.type === "ally_action" && age < 6e3) ;
+        else if (e.type === "decision_blocked" && age < 1e4) {
           ctx.recentDecisionBlocked++;
         }
       }
       const gm = this.getGroupManager();
       if (gm) {
         const groupActions = gm.getGroupActions(this.entity);
-        const recent = groupActions.slice().reverse().find((action) => action.botId !== this.entity.id);
-        if (recent) {
-          ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
+        const recent = groupActions.filter((action) => action.botId !== this.entity.id);
+        const latestByAlly = /* @__PURE__ */ new Map();
+        for (const action of recent) {
+          latestByAlly.set(action.botId, action);
+        }
+        const latestActions = Array.from(latestByAlly.values()).sort((a, b) => a.time - b.time);
+        for (const action of latestActions) {
+          const normalized = { type: action.type, data: action.data, fromBotId: action.botId, time: action.time };
+          ctx.recentAllyActions.push(normalized);
+        }
+        if (ctx.recentAllyActions.length) {
+          ctx.recentAllyAction = ctx.recentAllyActions[ctx.recentAllyActions.length - 1];
         }
       }
       return ctx;
@@ -2046,16 +2256,17 @@
         alertPosition: this.alertPosition,
         coverPosition: this.coverPosition,
         firingPosition: this.firingPosition,
+        flankPosition: this.flankPosition,
+        flankTargetAnchor: this.flankTargetAnchor,
         patrolRoute: this.patrolRoute ? this.patrolRoute.map((p) => ({ gx: p.gx, gy: p.gy })) : [],
         patrolIndex: this.patrolIndex,
         lastShotAgeMs: ageOf(this.lastShotTime),
         lastBurstEndAgeMs: ageOf(this.lastBurstEndTime),
         lastGrenadeAgeMs: ageOf(this.lastGrenadeTime),
         lastMedkitAgeMs: ageOf(this.lastMedkitTime),
-        memoryLog: this.memoryLog.slice(-8).map((e) => {
-          const { time, ...entry } = e;
-          return { ...entry, ageMs: ageOf(time) };
-        }),
+        memoryLog: this.journal.serialize(now, 8),
+        persistentGoal: this.goal.serialize(now),
+        combatImprint: this.combatImprint.serialize(now),
         wasLowHealth: this.wasLowHealth
       };
     }
@@ -2084,6 +2295,8 @@
       if (data.alertPosition) this.alertPosition = data.alertPosition;
       if (data.coverPosition) this.coverPosition = data.coverPosition;
       if (data.firingPosition) this.firingPosition = data.firingPosition;
+      if (data.flankPosition) this.flankPosition = data.flankPosition;
+      if (data.flankTargetAnchor) this.flankTargetAnchor = data.flankTargetAnchor;
       if (Array.isArray(data.patrolRoute) && data.patrolRoute.length > 0) {
         this.patrolRoute = data.patrolRoute;
       }
@@ -2097,12 +2310,15 @@
       if (data.lastMedkitAgeMs !== void 0) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
       else if (data.lastMedkitTime !== void 0) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
       if (Array.isArray(data.memoryLog)) {
-        this.memoryLog = data.memoryLog.map((e) => {
-          if (e.ageMs !== void 0) return { ...e, time: restoreAge(e.ageMs) };
-          const legacyTime = e.time;
-          return { ...e, time: legacyTime > now ? now - (e.ttl || 8e3) - 1 : legacyTime };
+        const normalizedMemory = data.memoryLog.map((entry) => {
+          if (entry.ageMs !== void 0) return entry;
+          const legacyTime = entry.time;
+          return { ...entry, time: legacyTime > now ? now - (entry.ttl || 8e3) - 1 : legacyTime };
         });
+        this.journal.restore(normalizedMemory, now);
       }
+      if (data.persistentGoal) this.goal.restore(data.persistentGoal, now);
+      if (data.combatImprint) this.combatImprint.restore(data.combatImprint, now);
       if (data.wasLowHealth !== void 0) this.wasLowHealth = data.wasLowHealth;
       else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
     }
@@ -2337,22 +2553,38 @@
       if (ctx.recentCoverFailed.length > 0) {
         scores[INTENT.HOLD] -= 10;
       }
-      if (ctx.recentAllyAction && ctx.recentAllyAction.type === GROUP_ACTION_TYPE.MOVING_FLANK) {
-        scores[INTENT.HOLD] += 15;
-        scores[INTENT.PUSH] -= 5;
+      const allyActions = ctx.recentAllyActions?.length ? ctx.recentAllyActions : ctx.recentAllyAction ? [ctx.recentAllyAction] : [];
+      const actionCounts = /* @__PURE__ */ new Map();
+      for (const action of allyActions) {
+        actionCounts.set(action.type, (actionCounts.get(action.type) || 0) + 1);
       }
-      const jitter = 0.1;
-      for (const k in scores) {
-        scores[k] += Math.random() * jitter * Math.max(1, Math.abs(scores[k]));
+      const flankSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.MOVING_FLANK) || 0);
+      const suppressSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.SUPPRESSING) || 0);
+      const retreatSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.FALLING_BACK) || 0);
+      if (flankSignals) {
+        scores[INTENT.HOLD] += 15 * flankSignals;
+        scores[INTENT.PUSH] -= 5 * flankSignals;
       }
-      let best = INTENT.PATROL;
-      let bestScore = -Infinity;
+      if (suppressSignals) {
+        if (role === GROUP_ROLE.FLANK) scores[INTENT.PUSH] += 12 * suppressSignals;
+        if (role === GROUP_ROLE.SUPPRESS) scores[INTENT.HOLD] += 4 * suppressSignals;
+      }
+      if (retreatSignals) {
+        scores[INTENT.PUSH] -= 12 * retreatSignals;
+        scores[INTENT.FALL_BACK] += 8 * p.caution * retreatSignals;
+      }
+      let best = this.currentIntent || INTENT.PATROL;
+      let bestScore = scores[best] ?? -Infinity;
       for (const k in scores) {
         if (scores[k] > bestScore) {
           bestScore = scores[k];
           best = k;
         }
       }
+      const currentScore = scores[this.currentIntent] ?? -Infinity;
+      const margin = 10 + p.discipline * 8 + p.caution * 4;
+      const urgent = situation.hpPercent < 0.2 || situation.suppression > 0.8;
+      if (this.currentIntent && best !== this.currentIntent && !urgent && bestScore - currentScore < margin) return this.currentIntent;
       return best;
     }
     canChangeIntent(newIntent, now) {
@@ -2764,15 +2996,27 @@
       const pathfinder = this.world.pathfinding;
       if (this.currentPath && this.pathExpiry > performance.now() && this.pathIndex < this.currentPath.length) {
         const next = this.currentPath[this.pathIndex];
-        if (this.entity.gx === next.gx && this.entity.gy === next.gy) {
-          this.pathIndex++;
-        }
+        if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
         if (this.pathIndex < this.currentPath.length) {
           const step2 = this.currentPath[this.pathIndex];
-          this.moveTo(step2.gx, step2.gy);
+          if (!this.canMoveTo(step2.gx, step2.gy)) {
+            this.logEvent("path_abandoned", { tx, ty, stepGx: step2.gx, stepGy: step2.gy, reason: "step_blocked" });
+            this.currentPath = null;
+            this.pathIndex = 0;
+            this.pathExpiry = 0;
+          } else {
+            this.moveTo(step2.gx, step2.gy);
+            return;
+          }
+        } else {
+          this.currentPath = null;
+          this.pathIndex = 0;
         }
-        return;
       }
+      const recentFailure = this.journal.recent(null, 8e3).find(
+        (entry) => (entry.type === "path_failed" || entry.type === "path_abandoned") && entry.data.tx === tx && entry.data.ty === ty
+      );
+      if (recentFailure) return;
       const ctx = {
         targetGx: tx,
         targetGy: ty,
@@ -2789,7 +3033,8 @@
         return;
       }
       const step = pathfinder.stepToward(this.entity.gx, this.entity.gy, tx, ty, this.entity);
-      if (step) this.moveTo(step.gx, step.gy);
+      if (step && this.canMoveTo(step.gx, step.gy)) this.moveTo(step.gx, step.gy);
+      else this.logEvent("path_failed", { tx, ty, reason: "no_route" });
     }
     moveAwayFrom(tx, ty) {
       const dx = Math.sign(this.entity.gx - tx);
@@ -2866,6 +3111,57 @@
       }
       return best;
     }
+    findFlankPosition(targetGx, targetGy) {
+      const sector = this.world.grid.sector;
+      if (!sector) return null;
+      const dx = targetGx - this.entity.gx;
+      const dy = targetGy - this.entity.gy;
+      const length = Math.hypot(dx, dy) || 1;
+      let hash = 0;
+      for (const char of String(this.entity.id)) hash = hash * 31 + char.charCodeAt(0) | 0;
+      const side = Math.abs(hash) % 2 === 0 ? 1 : -1;
+      const perpX = -dy / length * side;
+      const perpY = dx / length * side;
+      const preferred = this.entity.getActiveWeapon()?.preferredDistance || 8;
+      const radius = Math.max(4, Math.min(7, Math.round(preferred * 0.65)));
+      const gm = this.getGroupManager();
+      const now = performance.now();
+      let best = null;
+      let bestScore = -Infinity;
+      for (let step = -2; step <= 2; step++) {
+        const angleOffset = step * 0.28;
+        const cos = Math.cos(angleOffset);
+        const sin = Math.sin(angleOffset);
+        const vx = perpX * cos - perpY * sin;
+        const vy = perpX * sin + perpY * cos;
+        const gx = Math.round(targetGx + vx * radius);
+        const gy = Math.round(targetGy + vy * radius);
+        if (gx < 0 || gy < 0 || gx >= sector.width || gy >= sector.height) continue;
+        if (!this.canMoveTo(gx, gy)) continue;
+        if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
+        const pathLen = this.findPathLength(gx, gy);
+        if (pathLen < 0 || pathLen > 24) continue;
+        const hasLOS = this.world.losCache.hasLineOfSight(
+          this.world.grid,
+          gx,
+          gy,
+          targetGx,
+          targetGy,
+          now
+        );
+        if (!hasLOS) continue;
+        const obstacle = this.world.grid.getObstacleAtCell(gx, gy);
+        const cover = obstacle?.coverValue || 0;
+        const distance = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
+        const score = 30 - pathLen * 1.4 - Math.abs(distance - radius) * 2 + cover * 5;
+        if (score > bestScore) {
+          bestScore = score;
+          best = { gx, gy };
+        }
+      }
+      if (best && gm) gm.reserve(best, this.entity.id, now);
+      return best;
+    }
     findBestFiringPos(targetGx, targetGy) {
       if (targetGx === void 0 || targetGy === void 0) return null;
       let best = null;
@@ -2887,7 +3183,14 @@
           if (cover < 0.25) continue;
           if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
           if (this.isBadCover(gx, gy)) continue;
-          const hasLOS = this.hasLineOfSightTo(targetGx, targetGy);
+          const hasLOS = this.world.losCache.hasLineOfSight(
+            this.world.grid,
+            gx,
+            gy,
+            targetGx,
+            targetGy,
+            now
+          );
           const dist = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
           const distScore = Math.max(0, 1 - Math.abs(dist - preferred) / Math.max(1, preferred));
           const pathLen = this.findPathLength(gx, gy);
@@ -3095,7 +3398,34 @@
       const situation = this.assessSituation(now);
       const isLowHealth = situation.hpPercent < 0.2;
       const enteredLowHealth = isLowHealth && !this.wasLowHealth;
-      const criticalChange = this.state === AI_STATE.COMBAT && !this.wasInCombat || enteredLowHealth || situation.playerVisible && !this.wasPlayerVisible;
+      const enteringCombat = this.state === AI_STATE.COMBAT && !this.wasInCombat;
+      const leavingCombat = this.wasInCombat && this.state !== AI_STATE.COMBAT;
+      const criticalChange = enteringCombat || enteredLowHealth || situation.playerVisible && !this.wasPlayerVisible;
+      if (enteringCombat) {
+        this.goal.suspend("combat", now);
+        this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+      } else if (leavingCombat) {
+        const pos = this.lastCombatPosition || { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+        const hpRatio = this.entity.hp / Math.max(1, this.entity.maxHp);
+        const activeWeapon = this.entity.getActiveWeapon?.() || null;
+        const combatEvents = this.journal.recent(null, 2e4);
+        const damageEvents = combatEvents.filter((e) => e.type === "damage_taken").length;
+        const shotEvents = combatEvents.filter((e) => e.type === "shot_fired").length;
+        this.combatImprint.record({
+          ...pos,
+          severity: hpRatio < 0.4 || damageEvents >= 3 ? "high" : damageEvents > 0 || shotEvents >= 3 ? "moderate" : "low",
+          hpRatio,
+          weaponId: activeWeapon?.id || this.entity.currentWeaponId || null,
+          ammoRemaining: Number.isFinite(this.entity.currentAmmo) ? this.entity.currentAmmo : null,
+          damageEvents,
+          shotsFired: shotEvents,
+          interruptedGoal: this.goal.suspended?.goal?.type || this.goal.active?.type || null,
+          returnToGoal: !!this.goal.suspended
+        }, now);
+        this.lastCombatPosition = null;
+        this.goal.resume(now);
+      }
+      if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
       this.wasInCombat = this.state === AI_STATE.COMBAT;
       this.wasPlayerVisible = situation.playerVisible;
       this.wasLowHealth = isLowHealth;
@@ -3123,7 +3453,11 @@
     executeFallBack(now, situation) {
       this.publishAllyAction(GROUP_ACTION_TYPE.FALLING_BACK, { gx: this.entity.gx, gy: this.entity.gy });
       this.tryUseMedkit(now);
-      if (!this.coverPosition || this.isCoverInvalid()) {
+      if (this.coverPosition && this.isCoverInvalid()) {
+        this.logEvent("cover_failed", { gx: this.coverPosition.gx, gy: this.coverPosition.gy, reason: "cover_invalid" });
+        this.coverPosition = null;
+      }
+      if (!this.coverPosition) {
         this.coverPosition = this.findBestCover();
       }
       if (this.coverPosition) {
@@ -3145,7 +3479,25 @@
       }
       const player = this.world.player;
       if (situation.role === GROUP_ROLE.FLANK) {
-        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, { gx: player.gx, gy: player.gy });
+        const targetAnchor = { gx: player.gx, gy: player.gy };
+        const anchorChanged = !this.flankTargetAnchor || Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
+        if (anchorChanged || !this.flankPosition || !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy)) {
+          this.flankPosition = this.findFlankPosition(player.gx, player.gy);
+          this.flankTargetAnchor = targetAnchor;
+        }
+        if (this.flankPosition) {
+          this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+          const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, "chebyshev");
+          if (flankDistance > 1) {
+            this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+            return;
+          }
+        } else {
+          this.logEvent("flank_position_failed", { targetGx: player.gx, targetGy: player.gy });
+        }
+      } else {
+        this.flankPosition = null;
+        this.flankTargetAnchor = null;
       }
       if (this.tryThrowGrenade(now)) return;
       if (situation.playerVisible) {
@@ -3270,10 +3622,21 @@
         this.generatePatrolRoute();
         return;
       }
-      const target = this.patrolRoute[this.patrolIndex];
+      let target = this.patrolRoute[this.patrolIndex];
       if (!target) {
         this.patrolIndex = 0;
         return;
+      }
+      if (this.combatImprint.shouldAvoid(target.gx, target.gy, now, 3, this.world.currentSectorId)) {
+        for (let offset = 1; offset < this.patrolRoute.length; offset++) {
+          const candidateIndex = (this.patrolIndex + offset) % this.patrolRoute.length;
+          const candidate = this.patrolRoute[candidateIndex];
+          if (!this.combatImprint.shouldAvoid(candidate.gx, candidate.gy, now, 3, this.world.currentSectorId)) {
+            this.patrolIndex = candidateIndex;
+            target = candidate;
+            break;
+          }
+        }
       }
       const dist = this.entity.getDistanceTo(target.gx, target.gy, "chebyshev");
       if (dist <= 1) {
@@ -6286,6 +6649,8 @@
       this.lastFrameTime = performance.now();
       this.fps = 60;
       this.radioLog = [];
+      this.botBubbles = /* @__PURE__ */ new Map();
+      this.showBotBubbles = true;
       this.mount();
     }
     mount() {
@@ -6307,10 +6672,16 @@
       <div id="debug-fps">FPS: —</div>
       <div id="debug-entities">${t("debug.entities")}: —</div>
       <div id="debug-projectiles">${t("debug.projectiles")}: —</div>
+      <label style="display:block;margin:5px 0;color:#ddd;cursor:pointer;"><input id="debug-bubbles-toggle" type="checkbox" checked> Пузырьки ботов</label>
       <hr style="margin:4px 0;border-color:#333;">
       <div id="debug-radio-log" style="font-size:10px;color:#aaa;max-height:100px;overflow-y:auto;"></div>
     `;
       document.body.appendChild(this.panel);
+      const bubbleToggle = this.panel.querySelector("#debug-bubbles-toggle");
+      if (bubbleToggle) bubbleToggle.addEventListener("change", () => {
+        this.showBotBubbles = bubbleToggle.checked;
+        this.updateBotBubbles();
+      });
       this.container.addEventListener("mousemove", (e) => {
         if (!this.enabled) return;
         const rect = this.container.getBoundingClientRect();
@@ -6330,7 +6701,11 @@
       this.enabled = on;
       this.canvas.style.display = on ? "block" : "none";
       this.panel.style.display = on ? "block" : "none";
-      if (!on) this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      if (!on) {
+        this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+        for (const bubble of this.botBubbles.values()) bubble.remove();
+        this.botBubbles.clear();
+      }
     }
     toggle() {
       this.setEnabled(!this.enabled);
@@ -6343,7 +6718,10 @@
       this.lastRedraw = now;
       this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
       this.drawLOS();
+      this.drawGroupLinks();
       this.drawBotStates();
+      this.drawBotLOS();
+      this.updateBotBubbles();
       this.drawPOIs();
       this.drawPath();
       this.updateStats(now);
@@ -6375,6 +6753,89 @@
       this.ctx.strokeStyle = color;
       this.ctx.lineWidth = 2;
       this.ctx.stroke();
+    }
+    drawGroupLinks() {
+      const gm = this.world.groupManager;
+      if (!gm) return;
+      const cam = this.world.camera;
+      for (const group of gm.groups.values()) {
+        const members = [...group.members].map((id) => this.world.entities.get(id)).filter((e) => e && e.isAlive && e.botBrain);
+        if (members.length < 2) continue;
+        const anchor = members[0];
+        const a = cam.toScreen(anchor.gx, anchor.gy);
+        for (let i = 1; i < members.length; i++) {
+          const b = cam.toScreen(members[i].gx, members[i].gy);
+          this.ctx.beginPath();
+          this.ctx.moveTo(a.x + CELL_SIZE / 2, a.y + CELL_SIZE / 2);
+          this.ctx.lineTo(b.x + CELL_SIZE / 2, b.y + CELL_SIZE / 2);
+          this.ctx.strokeStyle = "rgba(80,180,255,0.28)";
+          this.ctx.setLineDash([2, 5]);
+          this.ctx.lineWidth = 1;
+          this.ctx.stroke();
+          this.ctx.setLineDash([]);
+        }
+      }
+    }
+    drawBotLOS() {
+      const player = this.world.player;
+      if (!player || !player.isAlive) return;
+      const cam = this.world.camera;
+      for (const bot of this.world.entities.values()) {
+        if (bot.isPlayer || !bot.isAlive || !bot.botBrain) continue;
+        const a = cam.toScreen(bot.gx, bot.gy);
+        const b = cam.toScreen(player.gx, player.gy);
+        const visible = this.world.grid.hasLineOfSight(bot.gx, bot.gy, player.gx, player.gy);
+        this.ctx.beginPath();
+        this.ctx.moveTo(a.x + CELL_SIZE / 2, a.y + CELL_SIZE / 2);
+        this.ctx.lineTo(b.x + CELL_SIZE / 2, b.y + CELL_SIZE / 2);
+        this.ctx.strokeStyle = visible ? "rgba(0,255,80,0.18)" : "rgba(255,60,60,0.14)";
+        this.ctx.lineWidth = 1;
+        this.ctx.stroke();
+      }
+    }
+    updateBotBubbles() {
+      if (!this.enabled || !this.showBotBubbles) {
+        for (const bubble of this.botBubbles.values()) bubble.style.display = "none";
+        return;
+      }
+      const cam = this.world.camera;
+      const gm = this.world.groupManager;
+      const aliveIds = /* @__PURE__ */ new Set();
+      const esc = (v) => String(v ?? "—").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+      for (const bot of this.world.entities.values()) {
+        if (bot.isPlayer || !bot.isAlive || !bot.botBrain) continue;
+        aliveIds.add(bot.id);
+        const brain = bot.botBrain;
+        let bubble = this.botBubbles.get(bot.id);
+        if (!bubble) {
+          bubble = document.createElement("div");
+          bubble.style.cssText = "position:absolute;z-index:101;pointer-events:none;max-width:210px;min-width:145px;padding:4px 6px;border:1px solid rgba(100,190,255,.55);border-radius:4px;background:rgba(5,12,20,.88);color:#d5e8f4;font:9px/1.35 monospace;white-space:normal;";
+          this.container.appendChild(bubble);
+          this.botBubbles.set(bot.id, bubble);
+        }
+        const screen = cam.toScreen(bot.gx, bot.gy);
+        bubble.style.display = "block";
+        bubble.style.left = `${Math.max(2, Math.min(this.canvas.width - 215, screen.x + CELL_SIZE + 3))}px`;
+        bubble.style.top = `${Math.max(2, Math.min(this.canvas.height - 92, screen.y - 2))}px`;
+        const role = gm?.getRole(bot) || "—";
+        const group = gm?.getGroupForBot(bot);
+        const goal = brain.goal?.active?.type || (brain.goal?.suspended ? `resume:${brain.goal.suspended.goal?.type || "?"}` : "—");
+        const weapon = bot.getActiveWeapon?.();
+        const target = brain.intentTarget ? `${brain.intentTarget.gx},${brain.intentTarget.gy}` : "—";
+        const visible = this.world.grid.hasLineOfSight(bot.gx, bot.gy, this.world.player.gx, this.world.player.gy);
+        const journal = brain.journal?.entries?.slice(-2).map((e) => `${e.type}${e.count > 1 ? `×${e.count}` : ""}`).join(", ") || "—";
+        const recentGroupAction = gm?.getGroupActions(bot)?.filter((a) => a.botId !== bot.id).slice(-1)[0];
+        const groupAction = recentGroupAction ? `${recentGroupAction.type} #${recentGroupAction.botId}` : "—";
+        const imprint = brain.combatImprint?.active ? `${brain.combatImprint.active.severity || "active"}` : "—";
+        const path = brain.currentPath ? `${Math.max(0, brain.currentPath.length - (brain.pathIndex || 0))} cells` : "none";
+        bubble.innerHTML = `<b>#${esc(bot.id)} ${esc(brain.state)} / ${esc(brain.currentIntent)}</b><br>pos:${bot.gx},${bot.gy} facing:${Math.round(bot.facingAngle * 180 / Math.PI)}°<br>role:${esc(role)} group:${esc(group?.id || "—")} (${group?.members?.size || 0})<br>HP:${Math.round(bot.hp)}/${bot.maxHp} sup:${Math.round((bot.suppression || 0) * 100)}% interest:${Math.round(brain.interest || 0)}<br>weapon:${esc(weapon?.id || "—")} ammo:${esc(bot.currentAmmo)}${bot.isReloading ? " [reload]" : ""}<br>goal:${esc(goal)} target:${esc(target)} geomLOS:${visible ? "YES" : "NO"}<br>groupAction:${esc(groupAction)} imprint:${esc(imprint)}<br>path:${esc(path)}<br>recent:${esc(journal)}`;
+      }
+      for (const [id, bubble] of this.botBubbles) {
+        if (!aliveIds.has(id)) {
+          bubble.remove();
+          this.botBubbles.delete(id);
+        }
+      }
     }
     drawBotStates() {
       const cam = this.world.camera;

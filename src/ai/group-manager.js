@@ -28,40 +28,68 @@ export class GroupManager {
     const assigned = new Set();
     const newGroups = new Map();
     const newBotToGroup = new Map();
+    const nextMemberships = [];
 
+    // Build the current proximity clusters first. Group identity is persistent:
+    // routine 2-second membership refreshes must not create a brand-new group.
     for (const bot of bots) {
       if (assigned.has(bot.id)) continue;
-
-      const groupId = 'group_' + (this.nextGroupId++);
       const members = new Set([bot.id]);
       assigned.add(bot.id);
 
       for (const other of bots) {
-        if (assigned.has(other.id)) continue;
-        if (other === bot) continue;
+        if (assigned.has(other.id) || other === bot) continue;
         const d = Math.max(Math.abs(other.gx - bot.gx), Math.abs(other.gy - bot.gy));
         if (d <= GROUP_CONFIG.GROUP_RANGE) {
           members.add(other.id);
           assigned.add(other.id);
         }
       }
+      nextMemberships.push(members);
+    }
 
-      const oldGroup = this.botToGroup.has(bot.id) ? this.groups.get(this.botToGroup.get(bot.id)) : null;
+    // Match each new cluster to at most one previous group by maximum member
+    // overlap. This preserves its id and tactical state across ordinary updates,
+    // while splits/merges still produce deterministic ownership of old state.
+    const candidates = [];
+    for (let nextIndex = 0; nextIndex < nextMemberships.length; nextIndex++) {
+      const members = nextMemberships[nextIndex];
+      for (const oldGroup of this.groups.values()) {
+        let overlap = 0;
+        for (const id of members) if (oldGroup.members.has(id)) overlap++;
+        if (overlap > 0) candidates.push({ nextIndex, oldGroup, overlap });
+      }
+    }
+    candidates.sort((a, b) => b.overlap - a.overlap || a.oldGroup.id.localeCompare(b.oldGroup.id) || a.nextIndex - b.nextIndex);
+    const matchedNext = new Map();
+    const usedOld = new Set();
+    for (const candidate of candidates) {
+      if (matchedNext.has(candidate.nextIndex) || usedOld.has(candidate.oldGroup.id)) continue;
+      matchedNext.set(candidate.nextIndex, candidate.oldGroup);
+      usedOld.add(candidate.oldGroup.id);
+    }
 
-      const group = {
+    for (let i = 0; i < nextMemberships.length; i++) {
+      const members = nextMemberships[i];
+      const oldGroup = matchedNext.get(i) || null;
+      const groupId = oldGroup?.id || ('group_' + (this.nextGroupId++));
+      const group = oldGroup ? {
+        ...oldGroup,
+        members,
+        roles: new Map([...oldGroup.roles].filter(([id]) => members.has(id))),
+        reservations: new Map([...oldGroup.reservations].filter(([, res]) => members.has(res.botId)))
+      } : {
         id: groupId,
         members,
-        sharedLastKnown: oldGroup ? oldGroup.sharedLastKnown : null,
-        roles: oldGroup ? oldGroup.roles : new Map(),
-        reservations: oldGroup ? oldGroup.reservations : new Map(),
-        actionLog: oldGroup ? oldGroup.actionLog : [],
-        lastRoleAssign: oldGroup ? oldGroup.lastRoleAssign : 0
+        sharedLastKnown: null,
+        roles: new Map(),
+        reservations: new Map(),
+        actionLog: [],
+        lastRoleAssign: 0
       };
 
       newGroups.set(groupId, group);
-      for (const memberId of members) {
-        newBotToGroup.set(memberId, groupId);
-      }
+      for (const memberId of members) newBotToGroup.set(memberId, groupId);
     }
 
     this.groups = newGroups;
@@ -70,7 +98,7 @@ export class GroupManager {
     for (const group of this.groups.values()) {
       this.cleanupReservations(group, now);
       this.cleanupActionLog(group, now);
-      if (now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
+      if (group.roles.size === 0 || now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
         this.assignRoles(group, now);
         group.lastRoleAssign = now;
       }
@@ -127,16 +155,11 @@ export class GroupManager {
       return aDist - bDist;
     });
 
-    let flankCount = 0;
-    let suppressCount = 0;
-
-    for (const bot of sorted) {
+    const scored = sorted.map((bot) => {
       const p = bot.botBrain.personality;
       const weapon = bot.getActiveWeapon();
       const weaponId = weapon ? weapon.id : '';
       const inCover = !!bot.botBrain.coverPosition;
-
-      let role = GROUP_ROLE.ANCHOR;
 
       const suppressScore =
         (p.aggression * 1.0) +
@@ -144,30 +167,55 @@ export class GroupManager {
         (weaponId === 'ak47' ? 0.8 : 0) +
         (weaponId === 'ppsh41' ? 0.5 : 0) +
         (inCover ? 0.5 : 0);
-
       const flankScore =
         (p.aggression * 0.8) +
         (weaponId === 'saiga12' ? 1.2 : 0) +
         (weaponId === 'ppsh41' ? 0.8 : 0) +
         (p.caution < 0.4 ? 0.5 : 0);
-
       const anchorScore =
         (p.discipline * 1.2) +
         (weaponId === 'svd' ? 1.2 : 0) +
         (inCover ? 1.0 : 0);
+      return { bot, suppressScore, flankScore, anchorScore };
+    });
 
-      if (suppressScore >= flankScore && suppressScore >= anchorScore && suppressCount < GROUP_CONFIG.MAX_SUPPRESSORS) {
-        role = GROUP_ROLE.SUPPRESS;
-        suppressCount++;
-      } else if (flankScore > anchorScore && flankCount < GROUP_CONFIG.MAX_FLANKERS) {
-        role = GROUP_ROLE.FLANK;
-        flankCount++;
-      } else {
-        role = GROUP_ROLE.ANCHOR;
-      }
+    // Roles must form a useful team composition, not merely reflect each
+    // member's independent highest score. Otherwise a three-bot squad can
+    // become three suppressors and nobody actually performs the flank.
+    const assigned = new Set();
+    const assignBest = (scoreKey, role, candidates = scored) => {
+      const candidate = candidates
+        .filter((entry) => !assigned.has(entry.bot.id))
+        .sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
+      if (!candidate) return null;
+      group.roles.set(candidate.bot.id, role);
+      assigned.add(candidate.bot.id);
+      return candidate;
+    };
 
-      group.roles.set(bot.id, role);
+    group.roles.clear();
+    // Reserve the best anchor first so the squad always retains a stable
+    // reference member instead of assigning the last leftover bot arbitrarily.
+    assignBest('anchorScore', GROUP_ROLE.ANCHOR);
+    if (scored.length >= 3) assignBest('flankScore', GROUP_ROLE.FLANK);
+
+    // A two-person group gets at most one suppressor; larger groups can field
+    // more, but never consume the entire squad.
+    const suppressorLimit = Math.min(
+      GROUP_CONFIG.MAX_SUPPRESSORS,
+      Math.max(0, scored.length - assigned.size)
+    );
+    for (let i = 0; i < suppressorLimit; i++) {
+      assignBest('suppressScore', GROUP_ROLE.SUPPRESS);
     }
+
+    for (const entry of scored) {
+      if (!assigned.has(entry.bot.id)) {
+        group.roles.set(entry.bot.id, GROUP_ROLE.ANCHOR);
+        assigned.add(entry.bot.id);
+      }
+    }
+
   }
 
   updateSharedLastKnown(group, pos) {

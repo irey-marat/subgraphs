@@ -10,6 +10,9 @@ import {
 import { BALLISTICS } from '../data/ballistics.js';
 import { DIRECTIONS } from '../data/obstacles.js';
 import { CONSUMABLE_ITEMS } from '../data/items.js';
+import { WorkingJournal } from './working-journal.js';
+import { PersistentGoal } from './persistent-goal.js';
+import { CombatImprint } from './combat-imprint.js';
 
 const BOT_GRENADE_RANGE = 5;
 const BOT_MEDKIT_THRESHOLD = 0.35;
@@ -49,6 +52,7 @@ const MEMORY_TTL = {
   target_lost: 10000,
   path_planned: 8000,
   path_abandoned: 8000,
+  path_failed: 8000,
   position_reached: 8000,
   shot_fired: 8000,
   burst_finished: 8000,
@@ -78,8 +82,17 @@ export class BotBrain {
 
     this.awareness = 0;
 
-    this.memoryLog = [];
-    this.lastLogPrune = 0;
+    this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL });
+    // Patrol is the initial standing task; combat temporarily interrupts it.
+    this.goal = new PersistentGoal({ type: 'patrol' });
+    this.combatImprint = new CombatImprint();
+    this.lastCombatPosition = null;
+    // Compatibility accessor for older save/test integrations using memoryLog.
+    Object.defineProperty(this, 'memoryLog', {
+      configurable: true,
+      get: () => this.journal.entries,
+      set: (entries) => { if (Array.isArray(entries)) this.journal.entries = entries; }
+    });
 
     this.patrolRoute = [];
     this.patrolIndex = 0;
@@ -90,6 +103,8 @@ export class BotBrain {
     this.alertStartTime = 0;
     this.coverPosition = null;
     this.firingPosition = null;
+    this.flankPosition = null;
+    this.flankTargetAnchor = null;
 
     this.searchPhase = null;
     this.searchPhaseStart = 0;
@@ -141,24 +156,11 @@ export class BotBrain {
 
   logEvent(type, data, customTtl) {
     const now = performance.now();
-    const ttl = customTtl !== undefined ? customTtl : (MEMORY_TTL[type] || 8000);
-    this.memoryLog.push({
-      type,
-      time: now,
-      data: data || {},
-      ttl
-    });
-    if (this.memoryLog.length > MEMORY_LOG_MAX) {
-      this.memoryLog.shift();
-    }
-    if (now - this.lastLogPrune > 2000) {
-      this.pruneMemoryLog(now);
-      this.lastLogPrune = now;
-    }
+    this.journal.add(type, data || {}, customTtl, now);
   }
 
   pruneMemoryLog(now) {
-    this.memoryLog = this.memoryLog.filter((e) => now - e.time < e.ttl);
+    this.journal.prune(now);
   }
 
   publishAllyAction(type, data) {
@@ -193,10 +195,11 @@ export class BotBrain {
       recentCoverFailed: [],
       recentPathPlanned: null,
       recentAllyAction: null,
+      recentAllyActions: [],
       recentDecisionBlocked: 0
     };
 
-    for (const e of this.memoryLog) {
+    for (const e of this.journal.entries) {
       const age = now - e.time;
       if (e.type === 'intent_changed' && age < 10000) {
         ctx.intentChangesRecent++;
@@ -209,7 +212,8 @@ export class BotBrain {
       } else if (e.type === 'path_planned' && age < 8000) {
         ctx.recentPathPlanned = e.data;
       } else if (e.type === 'ally_action' && age < 6000) {
-        ctx.recentAllyAction = e.data;
+        // Journal ally_action entries are this bot's own publications. Keep them
+        // for continuity/debugging, but do not treat them as peer coordination.
       } else if (e.type === 'decision_blocked' && age < 10000) {
         ctx.recentDecisionBlocked++;
       }
@@ -218,9 +222,23 @@ export class BotBrain {
     const gm = this.getGroupManager();
     if (gm) {
       const groupActions = gm.getGroupActions(this.entity);
-      const recent = groupActions.slice().reverse().find((action) => action.botId !== this.entity.id);
-      if (recent) {
-        ctx.recentAllyAction = { type: recent.type, data: recent.data, fromBotId: recent.botId };
+      const recent = groupActions.filter((action) => action.botId !== this.entity.id);
+      // Multiple refreshes from the same ally should represent one current
+      // tactical signal, not multiply its score in chooseIntent().
+      const latestByAlly = new Map();
+      for (const action of recent) {
+        latestByAlly.set(action.botId, action);
+      }
+      // Map insertion order is not chronological when an existing ally updates
+      // its action. Sort the deduplicated signals by their actual timestamps so
+      // recentAllyAction always means the most recently published peer action.
+      const latestActions = Array.from(latestByAlly.values()).sort((a, b) => a.time - b.time);
+      for (const action of latestActions) {
+        const normalized = { type: action.type, data: action.data, fromBotId: action.botId, time: action.time };
+        ctx.recentAllyActions.push(normalized);
+      }
+      if (ctx.recentAllyActions.length) {
+        ctx.recentAllyAction = ctx.recentAllyActions[ctx.recentAllyActions.length - 1];
       }
     }
 
@@ -247,16 +265,17 @@ export class BotBrain {
       alertPosition: this.alertPosition,
       coverPosition: this.coverPosition,
       firingPosition: this.firingPosition,
+      flankPosition: this.flankPosition,
+      flankTargetAnchor: this.flankTargetAnchor,
       patrolRoute: this.patrolRoute ? this.patrolRoute.map((p) => ({ gx: p.gx, gy: p.gy })) : [],
       patrolIndex: this.patrolIndex,
       lastShotAgeMs: ageOf(this.lastShotTime),
       lastBurstEndAgeMs: ageOf(this.lastBurstEndTime),
       lastGrenadeAgeMs: ageOf(this.lastGrenadeTime),
       lastMedkitAgeMs: ageOf(this.lastMedkitTime),
-      memoryLog: this.memoryLog.slice(-8).map((e) => {
-        const { time, ...entry } = e;
-        return { ...entry, ageMs: ageOf(time) };
-      }),
+      memoryLog: this.journal.serialize(now, 8),
+      persistentGoal: this.goal.serialize(now),
+      combatImprint: this.combatImprint.serialize(now),
       wasLowHealth: this.wasLowHealth
     };
   }
@@ -287,6 +306,8 @@ export class BotBrain {
     if (data.alertPosition) this.alertPosition = data.alertPosition;
     if (data.coverPosition) this.coverPosition = data.coverPosition;
     if (data.firingPosition) this.firingPosition = data.firingPosition;
+    if (data.flankPosition) this.flankPosition = data.flankPosition;
+    if (data.flankTargetAnchor) this.flankTargetAnchor = data.flankTargetAnchor;
     if (Array.isArray(data.patrolRoute) && data.patrolRoute.length > 0) {
       this.patrolRoute = data.patrolRoute;
     }
@@ -300,12 +321,15 @@ export class BotBrain {
     if (data.lastMedkitAgeMs !== undefined) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
     else if (data.lastMedkitTime !== undefined) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
     if (Array.isArray(data.memoryLog)) {
-      this.memoryLog = data.memoryLog.map((e) => {
-        if (e.ageMs !== undefined) return { ...e, time: restoreAge(e.ageMs) };
-        const legacyTime = e.time;
-        return { ...e, time: legacyTime > now ? now - (e.ttl || 8000) - 1 : legacyTime };
+      const normalizedMemory = data.memoryLog.map((entry) => {
+        if (entry.ageMs !== undefined) return entry;
+        const legacyTime = entry.time;
+        return { ...entry, time: legacyTime > now ? now - (entry.ttl || 8000) - 1 : legacyTime };
       });
+      this.journal.restore(normalizedMemory, now);
     }
+    if (data.persistentGoal) this.goal.restore(data.persistentGoal, now);
+    if (data.combatImprint) this.combatImprint.restore(data.combatImprint, now);
     if (data.wasLowHealth !== undefined) this.wasLowHealth = data.wasLowHealth;
     else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
   }
@@ -592,24 +616,42 @@ export class BotBrain {
       scores[INTENT.HOLD] -= 10;
     }
 
-    if (ctx.recentAllyAction && ctx.recentAllyAction.type === GROUP_ACTION_TYPE.MOVING_FLANK) {
-      scores[INTENT.HOLD] += 15;
-      scores[INTENT.PUSH] -= 5;
+    const allyActions = ctx.recentAllyActions?.length ? ctx.recentAllyActions : (ctx.recentAllyAction ? [ctx.recentAllyAction] : []);
+    // Group context is a signal, not a vote. Limit its influence so large groups
+    // or multiple simultaneous updates cannot overwhelm local threat/personality.
+    const actionCounts = new Map();
+    for (const action of allyActions) {
+      actionCounts.set(action.type, (actionCounts.get(action.type) || 0) + 1);
+    }
+    const flankSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.MOVING_FLANK) || 0);
+    const suppressSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.SUPPRESSING) || 0);
+    const retreatSignals = Math.min(2, actionCounts.get(GROUP_ACTION_TYPE.FALLING_BACK) || 0);
+    if (flankSignals) {
+      scores[INTENT.HOLD] += 15 * flankSignals;
+      scores[INTENT.PUSH] -= 5 * flankSignals;
+    }
+    if (suppressSignals) {
+      if (role === GROUP_ROLE.FLANK) scores[INTENT.PUSH] += 12 * suppressSignals;
+      if (role === GROUP_ROLE.SUPPRESS) scores[INTENT.HOLD] += 4 * suppressSignals;
+    }
+    if (retreatSignals) {
+      scores[INTENT.PUSH] -= 12 * retreatSignals;
+      scores[INTENT.FALL_BACK] += 8 * p.caution * retreatSignals;
     }
 
-    const jitter = 0.1;
-    for (const k in scores) {
-      scores[k] += Math.random() * jitter * Math.max(1, Math.abs(scores[k]));
-    }
-
-    let best = INTENT.PATROL;
-    let bestScore = -Infinity;
+    let best = this.currentIntent || INTENT.PATROL;
+    let bestScore = scores[best] ?? -Infinity;
     for (const k in scores) {
       if (scores[k] > bestScore) {
         bestScore = scores[k];
         best = k;
       }
     }
+    // Intent commitment: small score differences should not interrupt an ongoing action.
+    const currentScore = scores[this.currentIntent] ?? -Infinity;
+    const margin = 10 + p.discipline * 8 + p.caution * 4;
+    const urgent = situation.hpPercent < 0.2 || situation.suppression > 0.8;
+    if (this.currentIntent && best !== this.currentIntent && !urgent && bestScore - currentScore < margin) return this.currentIntent;
     return best;
   }
 
@@ -1070,15 +1112,29 @@ export class BotBrain {
 
     if (this.currentPath && this.pathExpiry > performance.now() && this.pathIndex < this.currentPath.length) {
       const next = this.currentPath[this.pathIndex];
-      if (this.entity.gx === next.gx && this.entity.gy === next.gy) {
-        this.pathIndex++;
-      }
+      if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
       if (this.pathIndex < this.currentPath.length) {
         const step = this.currentPath[this.pathIndex];
-        this.moveTo(step.gx, step.gy);
+        if (!this.canMoveTo(step.gx, step.gy)) {
+          this.logEvent('path_abandoned', { tx, ty, stepGx: step.gx, stepGy: step.gy, reason: 'step_blocked' });
+          this.currentPath = null;
+          this.pathIndex = 0;
+          this.pathExpiry = 0;
+        } else {
+          this.moveTo(step.gx, step.gy);
+          return;
+        }
+      } else {
+        this.currentPath = null;
+        this.pathIndex = 0;
       }
-      return;
     }
+
+    const recentFailure = this.journal.recent(null, 8000).find((entry) =>
+      (entry.type === 'path_failed' || entry.type === 'path_abandoned') &&
+      entry.data.tx === tx && entry.data.ty === ty
+    );
+    if (recentFailure) return;
 
     const ctx = {
       targetGx: tx,
@@ -1098,7 +1154,8 @@ export class BotBrain {
     }
 
     const step = pathfinder.stepToward(this.entity.gx, this.entity.gy, tx, ty, this.entity);
-    if (step) this.moveTo(step.gx, step.gy);
+    if (step && this.canMoveTo(step.gx, step.gy)) this.moveTo(step.gx, step.gy);
+    else this.logEvent('path_failed', { tx, ty, reason: 'no_route' });
   }
 
   moveAwayFrom(tx, ty) {
@@ -1186,6 +1243,61 @@ export class BotBrain {
     return best;
   }
 
+  findFlankPosition(targetGx, targetGy) {
+    const sector = this.world.grid.sector;
+    if (!sector) return null;
+
+    const dx = targetGx - this.entity.gx;
+    const dy = targetGy - this.entity.gy;
+    const length = Math.hypot(dx, dy) || 1;
+    // Pick a stable side per bot so squad members do not all choose the same
+    // perpendicular approach. The side only changes when the target moves far.
+    let hash = 0;
+    for (const char of String(this.entity.id)) hash = ((hash * 31) + char.charCodeAt(0)) | 0;
+    const side = (Math.abs(hash) % 2 === 0) ? 1 : -1;
+    const perpX = (-dy / length) * side;
+    const perpY = (dx / length) * side;
+    const preferred = this.entity.getActiveWeapon()?.preferredDistance || 8;
+    const radius = Math.max(4, Math.min(7, Math.round(preferred * 0.65)));
+    const gm = this.getGroupManager();
+    const now = performance.now();
+    let best = null;
+    let bestScore = -Infinity;
+
+    // Search a compact arc on the assigned side of the target. A flank point
+    // must be reachable and provide a clear firing lane from that point.
+    for (let step = -2; step <= 2; step++) {
+      const angleOffset = step * 0.28;
+      const cos = Math.cos(angleOffset);
+      const sin = Math.sin(angleOffset);
+      const vx = perpX * cos - perpY * sin;
+      const vy = perpX * sin + perpY * cos;
+      const gx = Math.round(targetGx + vx * radius);
+      const gy = Math.round(targetGy + vy * radius);
+      if (gx < 0 || gy < 0 || gx >= sector.width || gy >= sector.height) continue;
+      if (!this.canMoveTo(gx, gy)) continue;
+      if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
+      const pathLen = this.findPathLength(gx, gy);
+      if (pathLen < 0 || pathLen > 24) continue;
+
+      const hasLOS = this.world.losCache.hasLineOfSight(
+        this.world.grid, gx, gy, targetGx, targetGy, now
+      );
+      if (!hasLOS) continue;
+      const obstacle = this.world.grid.getObstacleAtCell(gx, gy);
+      const cover = obstacle?.coverValue || 0;
+      const distance = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
+      const score = 30 - pathLen * 1.4 - Math.abs(distance - radius) * 2 + cover * 5;
+      if (score > bestScore) {
+        bestScore = score;
+        best = { gx, gy };
+      }
+    }
+
+    if (best && gm) gm.reserve(best, this.entity.id, now);
+    return best;
+  }
+
   findBestFiringPos(targetGx, targetGy) {
     if (targetGx === undefined || targetGy === undefined) return null;
     let best = null;
@@ -1209,7 +1321,9 @@ export class BotBrain {
         if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
         if (this.isBadCover(gx, gy)) continue;
 
-        const hasLOS = this.hasLineOfSightTo(targetGx, targetGy);
+        const hasLOS = this.world.losCache.hasLineOfSight(
+          this.world.grid, gx, gy, targetGx, targetGy, now
+        );
         const dist = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
         const distScore = Math.max(0, 1 - Math.abs(dist - preferred) / Math.max(1, preferred));
 
@@ -1449,10 +1563,38 @@ export class BotBrain {
     const isLowHealth = situation.hpPercent < 0.2;
     const enteredLowHealth = isLowHealth && !this.wasLowHealth;
 
+    const enteringCombat = this.state === AI_STATE.COMBAT && !this.wasInCombat;
+    const leavingCombat = this.wasInCombat && this.state !== AI_STATE.COMBAT;
     const criticalChange =
-      (this.state === AI_STATE.COMBAT && !this.wasInCombat) ||
+      enteringCombat ||
       enteredLowHealth ||
       (situation.playerVisible && !this.wasPlayerVisible);
+
+    if (enteringCombat) {
+      this.goal.suspend('combat', now);
+      this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+    } else if (leavingCombat) {
+      const pos = this.lastCombatPosition || { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+      const hpRatio = this.entity.hp / Math.max(1, this.entity.maxHp);
+      const activeWeapon = this.entity.getActiveWeapon?.() || null;
+      const combatEvents = this.journal.recent(null, 20000);
+      const damageEvents = combatEvents.filter((e) => e.type === 'damage_taken').length;
+      const shotEvents = combatEvents.filter((e) => e.type === 'shot_fired').length;
+      this.combatImprint.record({
+        ...pos,
+        severity: hpRatio < 0.4 || damageEvents >= 3 ? 'high' : (damageEvents > 0 || shotEvents >= 3 ? 'moderate' : 'low'),
+        hpRatio,
+        weaponId: activeWeapon?.id || this.entity.currentWeaponId || null,
+        ammoRemaining: Number.isFinite(this.entity.currentAmmo) ? this.entity.currentAmmo : null,
+        damageEvents,
+        shotsFired: shotEvents,
+        interruptedGoal: this.goal.suspended?.goal?.type || this.goal.active?.type || null,
+        returnToGoal: !!this.goal.suspended
+      }, now);
+      this.lastCombatPosition = null;
+      this.goal.resume(now);
+    }
+    if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
 
     this.wasInCombat = this.state === AI_STATE.COMBAT;
     this.wasPlayerVisible = situation.playerVisible;
@@ -1485,7 +1627,11 @@ export class BotBrain {
   executeFallBack(now, situation) {
     this.publishAllyAction(GROUP_ACTION_TYPE.FALLING_BACK, { gx: this.entity.gx, gy: this.entity.gy });
     this.tryUseMedkit(now);
-    if (!this.coverPosition || this.isCoverInvalid()) {
+    if (this.coverPosition && this.isCoverInvalid()) {
+      this.logEvent('cover_failed', { gx: this.coverPosition.gx, gy: this.coverPosition.gy, reason: 'cover_invalid' });
+      this.coverPosition = null;
+    }
+    if (!this.coverPosition) {
       this.coverPosition = this.findBestCover();
     }
     if (this.coverPosition) {
@@ -1510,7 +1656,28 @@ export class BotBrain {
     const player = this.world.player;
 
     if (situation.role === GROUP_ROLE.FLANK) {
-      this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, { gx: player.gx, gy: player.gy });
+      const targetAnchor = { gx: player.gx, gy: player.gy };
+      const anchorChanged = !this.flankTargetAnchor ||
+        Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
+      if (anchorChanged || !this.flankPosition || !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy)) {
+        this.flankPosition = this.findFlankPosition(player.gx, player.gy);
+        this.flankTargetAnchor = targetAnchor;
+      }
+      if (this.flankPosition) {
+        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+        const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, 'chebyshev');
+        if (flankDistance > 1) {
+          this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+          return;
+        }
+      } else {
+        // Do not silently turn a failed flank into a direct charge. Fall back to
+        // ordinary firing-position selection and let the group know the flank failed.
+        this.logEvent('flank_position_failed', { targetGx: player.gx, targetGy: player.gy });
+      }
+    } else {
+      this.flankPosition = null;
+      this.flankTargetAnchor = null;
     }
 
     if (this.tryThrowGrenade(now)) return;
@@ -1643,8 +1810,19 @@ export class BotBrain {
     }
 
     if (this.patrolRoute.length === 0) { this.generatePatrolRoute(); return; }
-    const target = this.patrolRoute[this.patrolIndex];
+    let target = this.patrolRoute[this.patrolIndex];
     if (!target) { this.patrolIndex = 0; return; }
+    if (this.combatImprint.shouldAvoid(target.gx, target.gy, now, 3, this.world.currentSectorId)) {
+      for (let offset = 1; offset < this.patrolRoute.length; offset++) {
+        const candidateIndex = (this.patrolIndex + offset) % this.patrolRoute.length;
+        const candidate = this.patrolRoute[candidateIndex];
+        if (!this.combatImprint.shouldAvoid(candidate.gx, candidate.gy, now, 3, this.world.currentSectorId)) {
+          this.patrolIndex = candidateIndex;
+          target = candidate;
+          break;
+        }
+      }
+    }
     const dist = this.entity.getDistanceTo(target.gx, target.gy, 'chebyshev');
     if (dist <= 1) {
       if (now > this.patrolPauseUntil) {
