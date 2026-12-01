@@ -4,6 +4,16 @@ import { CELL_SIZE, SUPPRESSION_GAIN, SUPPRESSION_NEAR_RADIUS } from '../core/co
 import { BALLISTICS } from '../data/ballistics.js';
 import { rollHitZone } from '../data/armor.js';
 
+// Armor that stops a projectile should reduce impact damage, not produce a
+// negative value that is later clamped to zero for every non-penetrating hit.
+export function calculateImpactDamage(energyJ, penetrationMm, armorMm, zoneMultiplier = 1) {
+  const penetrates = penetrationMm >= armorMm;
+  const damage = penetrates
+    ? energyJ * BALLISTICS.K_PEN
+    : energyJ * BALLISTICS.K_NONPEN * (1 - penetrationMm / Math.max(armorMm, 0.01));
+  return Math.max(0, damage * zoneMultiplier);
+}
+
 export class Projectile {
   constructor({ weapon, ammo, startGx, startGy, dirX, dirY, owner, world, grenade = null }) {
     this.weapon = weapon;
@@ -64,6 +74,8 @@ export class Projectile {
     this.visualHeightPx = 0;
 
     this.suppressedCells = new Set();
+    // Obstacle resistance is charged once per continuous contact, not once per frame.
+    this.obstaclesInContact = new Set();
     this.ricochetCount = 0;
   }
 
@@ -108,11 +120,15 @@ export class Projectile {
     const traversed = grid.getLineCells(startCellX, startCellY, endCellX, endCellY);
     const cells = traversed.length > 1 ? traversed.slice(1) : traversed;
     const processedObstacles = new Set();
+    const obstaclesInContact = new Set();
 
     for (const cell of cells) {
       const cellX = cell.x;
       const cellY = cell.y;
       const obs = grid.getObstacleAtCell(cellX, cellY);
+      if (obs && obs.obstacleResistance > 0) {
+        obstaclesInContact.add(obs.id);
+      }
       if (obs && obs.obstacleResistance > 0 && !processedObstacles.has(obs.id)) {
         processedObstacles.add(obs.id);
         if (this.isRocket) {
@@ -120,21 +136,24 @@ export class Projectile {
           return false;
         }
 
-        const ricochetResult = this.tryRicochet(obs);
-        if (ricochetResult === 'ricochet') {
-          this.wx = nx;
-          this.wy = ny;
-          this.traveledCells += stepCells;
-          return true;
-        }
-        if (ricochetResult === 'absorbed') return false;
+        if (!this.obstaclesInContact.has(obs.id)) {
+          const ricochetResult = this.tryRicochet(obs);
+          if (ricochetResult === 'ricochet') {
+            this.wx = nx;
+            this.wy = ny;
+            this.traveledCells += stepCells;
+            this.obstaclesInContact = obstaclesInContact;
+            return true;
+          }
+          if (ricochetResult === 'absorbed') return false;
 
-        const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
-        const penMm = this.penetrationMm();
-        if (penMm < resMm) {
-          this.E *= (1 - resMm / Math.max(penMm, 0.01));
-        } else {
-          this.E *= (1 - (resMm / Math.max(penMm, 0.01)) * 0.3);
+          const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
+          const penMm = this.penetrationMm();
+          if (penMm < resMm) {
+            this.E *= (1 - resMm / Math.max(penMm, 0.01));
+          } else {
+            this.E *= (1 - (resMm / Math.max(penMm, 0.01)) * 0.3);
+          }
         }
         if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
       }
@@ -151,6 +170,7 @@ export class Projectile {
     }
 
 
+    this.obstaclesInContact = obstaclesInContact;
     this.wx = nx;
     this.wy = ny;
     this.traveledCells += stepCells;
@@ -238,13 +258,7 @@ export class Projectile {
     const penMm = this.penetrationMm();
     const E = this.E;
 
-    let damage;
-    if (penMm >= armorMm) {
-      damage = E * BALLISTICS.K_PEN;
-    } else {
-      damage = E * BALLISTICS.K_NONPEN * (1 - armorMm / Math.max(penMm, 0.01));
-    }
-    const finalDamage = Math.max(0, damage * zone.multiplier);
+    const finalDamage = calculateImpactDamage(E, penMm, armorMm, zone.multiplier);
 
     target.applyDamage(finalDamage, this.owner, zone);
     this.world.hitEffect(target, zone);

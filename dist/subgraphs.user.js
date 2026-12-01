@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gwars.io -- subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-11-30
+// @version      2026-12-01
 // @description  Subgraphs/Недографы. Игра, основанная на gwars.io
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -461,6 +461,7 @@
   const VIEW_W = 25;
   const VIEW_H = 25;
   const CAMERA_MARGIN = 4;
+  const MOVE_COOLDOWN = 0.15;
   const MINIMAP_PX_PER_CELL = 2;
   const MINIMAP_SIZE = 98 * MINIMAP_PX_PER_CELL;
   const BOT_TURN_DELAY_MS = 200;
@@ -1627,16 +1628,25 @@
       const newGroups = /* @__PURE__ */ new Map();
       const newBotToGroup = /* @__PURE__ */ new Map();
       const nextMemberships = [];
-      for (const bot of bots) {
-        if (assigned.has(bot.id)) continue;
-        const members = /* @__PURE__ */ new Set([bot.id]);
-        assigned.add(bot.id);
-        for (const other of bots) {
-          if (assigned.has(other.id) || other === bot) continue;
-          const d = Math.max(Math.abs(other.gx - bot.gx), Math.abs(other.gy - bot.gy));
-          if (d <= GROUP_CONFIG.GROUP_RANGE) {
-            members.add(other.id);
-            assigned.add(other.id);
+      bots.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      for (const seed of bots) {
+        if (assigned.has(seed.id)) continue;
+        const members = /* @__PURE__ */ new Set();
+        const queue = [seed];
+        assigned.add(seed.id);
+        for (let cursor = 0; cursor < queue.length; cursor++) {
+          const current = queue[cursor];
+          members.add(current.id);
+          for (const candidate of bots) {
+            if (assigned.has(candidate.id)) continue;
+            const d = Math.max(
+              Math.abs(candidate.gx - current.gx),
+              Math.abs(candidate.gy - current.gy)
+            );
+            if (d <= GROUP_CONFIG.GROUP_RANGE) {
+              assigned.add(candidate.id);
+              queue.push(candidate);
+            }
           }
         }
         nextMemberships.push(members);
@@ -2383,15 +2393,19 @@
       const dy = player.gy - this.entity.gy;
       const distance = Math.hypot(dx, dy);
       if (distance < 2) return { gx: player.gx, gy: player.gy };
-      let vx = 0, vy = 0;
-      if (player.moveDirection) {
-        vx = player.moveDirection.dx;
-        vy = player.moveDirection.dy;
+      if (!(player.moveCooldown > 0 || player.isMoving) || !player.moveDirection) {
+        return { gx: player.gx, gy: player.gy };
       }
-      if (vx === 0 && vy === 0) return { gx: player.gx, gy: player.gy };
-      const bulletSpeedCellsPerSec = weapon.bulletSpeedPx / CELL_SIZE;
-      if (bulletSpeedCellsPerSec <= 0) return { gx: player.gx, gy: player.gy };
-      const timeToHit = distance / bulletSpeedCellsPerSec;
+      const vx = player.moveDirection.dx / MOVE_COOLDOWN;
+      const vy = player.moveDirection.dy / MOVE_COOLDOWN;
+      const ammo = AMMUNITION_TYPES[weapon.ammoId];
+      if (!ammo || !Number.isFinite(ammo.v0_mps)) return { gx: player.gx, gy: player.gy };
+      const projectileSpeedCellsPerSec = Math.min(
+        ammo.v0_mps * weapon.v0_scale,
+        BALLISTICS.VISUAL_SPEED_CELLS_PER_FRAME * 60
+      );
+      if (projectileSpeedCellsPerSec <= 0) return { gx: player.gx, gy: player.gy };
+      const timeToHit = distance / projectileSpeedCellsPerSec;
       let predGx = player.gx + vx * timeToHit;
       let predGy = player.gy + vy * timeToHit;
       const sector = this.world.grid.sector;
@@ -4366,6 +4380,11 @@
   function setProjectileClass(cls) {
     ProjectileLazy = cls;
   }
+  function calculateImpactDamage(energyJ, penetrationMm, armorMm, zoneMultiplier = 1) {
+    const penetrates = penetrationMm >= armorMm;
+    const damage = penetrates ? energyJ * BALLISTICS.K_PEN : energyJ * BALLISTICS.K_NONPEN * (1 - penetrationMm / Math.max(armorMm, 0.01));
+    return Math.max(0, damage * zoneMultiplier);
+  }
   class Projectile {
     constructor({ weapon, ammo, startGx, startGy, dirX, dirY, owner, world, grenade = null }) {
       this.weapon = weapon;
@@ -4416,6 +4435,7 @@
       this.element = null;
       this.visualHeightPx = 0;
       this.suppressedCells = /* @__PURE__ */ new Set();
+      this.obstaclesInContact = /* @__PURE__ */ new Set();
       this.ricochetCount = 0;
     }
     penetrationMm() {
@@ -4452,30 +4472,37 @@
       const traversed = grid.getLineCells(startCellX, startCellY, endCellX, endCellY);
       const cells = traversed.length > 1 ? traversed.slice(1) : traversed;
       const processedObstacles = /* @__PURE__ */ new Set();
+      const obstaclesInContact = /* @__PURE__ */ new Set();
       for (const cell of cells) {
         const cellX = cell.x;
         const cellY = cell.y;
         const obs = grid.getObstacleAtCell(cellX, cellY);
+        if (obs && obs.obstacleResistance > 0) {
+          obstaclesInContact.add(obs.id);
+        }
         if (obs && obs.obstacleResistance > 0 && !processedObstacles.has(obs.id)) {
           processedObstacles.add(obs.id);
           if (this.isRocket) {
             this.detonate(cellX + 0.5, cellY + 0.5);
             return false;
           }
-          const ricochetResult = this.tryRicochet(obs);
-          if (ricochetResult === "ricochet") {
-            this.wx = nx;
-            this.wy = ny;
-            this.traveledCells += stepCells;
-            return true;
-          }
-          if (ricochetResult === "absorbed") return false;
-          const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
-          const penMm = this.penetrationMm();
-          if (penMm < resMm) {
-            this.E *= 1 - resMm / Math.max(penMm, 0.01);
-          } else {
-            this.E *= 1 - resMm / Math.max(penMm, 0.01) * 0.3;
+          if (!this.obstaclesInContact.has(obs.id)) {
+            const ricochetResult = this.tryRicochet(obs);
+            if (ricochetResult === "ricochet") {
+              this.wx = nx;
+              this.wy = ny;
+              this.traveledCells += stepCells;
+              this.obstaclesInContact = obstaclesInContact;
+              return true;
+            }
+            if (ricochetResult === "absorbed") return false;
+            const resMm = obs.obstacleResistance * BALLISTICS.OBSTACLE_MM_SCALE;
+            const penMm = this.penetrationMm();
+            if (penMm < resMm) {
+              this.E *= 1 - resMm / Math.max(penMm, 0.01);
+            } else {
+              this.E *= 1 - resMm / Math.max(penMm, 0.01) * 0.3;
+            }
           }
           if (this.E < BALLISTICS.MIN_ENERGY_J) return false;
         }
@@ -4487,6 +4514,7 @@
         }
         this.applyFlybySuppression(cellX, cellY);
       }
+      this.obstaclesInContact = obstaclesInContact;
       this.wx = nx;
       this.wy = ny;
       this.traveledCells += stepCells;
@@ -4559,13 +4587,7 @@
       const armorMm = armor ? armor.armorClass_mm : 0;
       const penMm = this.penetrationMm();
       const E = this.E;
-      let damage;
-      if (penMm >= armorMm) {
-        damage = E * BALLISTICS.K_PEN;
-      } else {
-        damage = E * BALLISTICS.K_NONPEN * (1 - armorMm / Math.max(penMm, 0.01));
-      }
-      const finalDamage = Math.max(0, damage * zone.multiplier);
+      const finalDamage = calculateImpactDamage(E, penMm, armorMm, zone.multiplier);
       target.applyDamage(finalDamage, this.owner, zone);
       this.world.hitEffect(target, zone);
       this.world.emitSuppressionNear(target.gx, target.gy, target);
@@ -5129,8 +5151,8 @@
     checkHit(gx, gy, owner) {
       if (owner !== this.player) {
         if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
-          if (this.player.invulnerableUntil && performance.now() < this.player.invulnerableUntil) return null;
-          return this.player;
+          const playerIsInvulnerable = this.player.invulnerableUntil > performance.now();
+          if (!playerIsInvulnerable) return this.player;
         }
       }
       for (const bot of this.entities.values()) {
@@ -5359,6 +5381,19 @@
     handleTransition(tr) {
       this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
     }
+    clearTransientCombatState() {
+      this.taskQueue.clear();
+      for (const projectile of this.projectiles) {
+        if (projectile && projectile.destroy) projectile.destroy();
+      }
+      this.projectiles = [];
+      if (this.player) {
+        this.player.currentBurstId = null;
+        this.player.reloadToken++;
+        this.player.isReloading = false;
+        this.player.reloadEndTime = 0;
+      }
+    }
     async transitionToSector(targetSectorId, entryGx, entryGy) {
       this.saveSectorState(this.currentSectorId);
       for (const [id, e] of Array.from(this.entities)) {
@@ -5366,8 +5401,7 @@
         this.entities.delete(id);
         this.eventBus.emit("entity:removed", e);
       }
-      this.projectiles.forEach((p) => p.destroy && p.destroy());
-      this.projectiles = [];
+      this.clearTransientCombatState();
       this.smokeClouds = this.smokeClouds.filter((s) => s.sectorId === targetSectorId);
       this.currentSectorId = targetSectorId;
       await this.grid.loadSector(targetSectorId);
@@ -5548,6 +5582,7 @@
     }
     async deserialize(data) {
       if (!data) return;
+      this.clearTransientCombatState();
       this._nextEntityId = data.nextEntityId || 1;
       this.currentSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
       await this.grid.loadSector(this.currentSectorId);

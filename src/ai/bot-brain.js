@@ -4,10 +4,11 @@ import {
   AI_STATE, AI_CONFIG, INTENT, INTENT_FAMILY, MIN_INTENT_TIME,
   INTEREST_FACTORS, INTEREST_THRESHOLDS,
   RADIO_MSG_TYPE, SHOOTING_THRESHOLD, POI_TYPE, SOUND_LOUDNESS, CELL_SIZE,
-  SOUND_MAX_RANGE,
+  SOUND_MAX_RANGE, MOVE_COOLDOWN,
   GROUP_ROLE, GROUP_ACTION_TYPE, GROUP_CONFIG
 } from '../core/constants.js';
 import { BALLISTICS } from '../data/ballistics.js';
+import { AMMUNITION_TYPES } from '../data/ammunition.js';
 import { DIRECTIONS } from '../data/obstacles.js';
 import { CONSUMABLE_ITEMS } from '../data/items.js';
 import { WorkingJournal } from './working-journal.js';
@@ -409,17 +410,24 @@ export class BotBrain {
     const distance = Math.hypot(dx, dy);
     if (distance < 2) return { gx: player.gx, gy: player.gy };
 
-    let vx = 0, vy = 0;
-    if (player.moveDirection) {
-      vx = player.moveDirection.dx;
-      vy = player.moveDirection.dy;
+    // moveDirection is the last movement direction and remains set while stationary.
+    // Only extrapolate while the player is currently moving.
+    if (!(player.moveCooldown > 0 || player.isMoving) || !player.moveDirection) {
+      return { gx: player.gx, gy: player.gy };
     }
-    if (vx === 0 && vy === 0) return { gx: player.gx, gy: player.gy };
+    const vx = player.moveDirection.dx / MOVE_COOLDOWN;
+    const vy = player.moveDirection.dy / MOVE_COOLDOWN;
 
-    const bulletSpeedCellsPerSec = weapon.bulletSpeedPx / CELL_SIZE;
-    if (bulletSpeedCellsPerSec <= 0) return { gx: player.gx, gy: player.gy };
+    const ammo = AMMUNITION_TYPES[weapon.ammoId];
+    if (!ammo || !Number.isFinite(ammo.v0_mps)) return { gx: player.gx, gy: player.gy };
+    // Projectile.update() caps its actual travel speed for visual/gameplay stability.
+    const projectileSpeedCellsPerSec = Math.min(
+      ammo.v0_mps * weapon.v0_scale,
+      BALLISTICS.VISUAL_SPEED_CELLS_PER_FRAME * 60
+    );
+    if (projectileSpeedCellsPerSec <= 0) return { gx: player.gx, gy: player.gy };
 
-    const timeToHit = distance / bulletSpeedCellsPerSec;
+    const timeToHit = distance / projectileSpeedCellsPerSec;
     let predGx = player.gx + vx * timeToHit;
     let predGy = player.gy + vy * timeToHit;
 

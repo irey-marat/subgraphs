@@ -381,8 +381,10 @@ export class World {
   checkHit(gx, gy, owner) {
     if (owner !== this.player) {
       if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
-        if (this.player.invulnerableUntil && performance.now() < this.player.invulnerableUntil) return null;
-        return this.player;
+        const playerIsInvulnerable = this.player.invulnerableUntil > performance.now();
+        if (!playerIsInvulnerable) return this.player;
+        // Invulnerability protects the player; it must not make the entire
+        // grid cell transparent to a projectile that may intersect another entity.
       }
     }
     for (const bot of this.entities.values()) {
@@ -629,6 +631,23 @@ export class World {
     this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
   }
 
+  clearTransientCombatState() {
+    this.taskQueue.clear();
+    for (const projectile of this.projectiles) {
+      if (projectile && projectile.destroy) projectile.destroy();
+    }
+    this.projectiles = [];
+
+    // Burst and reload callbacks live in TaskQueue. Cancel the matching entity
+    // state as well, otherwise a cleared reload leaves the player reloading forever.
+    if (this.player) {
+      this.player.currentBurstId = null;
+      this.player.reloadToken++;
+      this.player.isReloading = false;
+      this.player.reloadEndTime = 0;
+    }
+  }
+
   async transitionToSector(targetSectorId, entryGx, entryGy) {
     this.saveSectorState(this.currentSectorId);
 
@@ -637,8 +656,7 @@ export class World {
       this.entities.delete(id);
       this.eventBus.emit('entity:removed', e);
     }
-    this.projectiles.forEach((p) => p.destroy && p.destroy());
-    this.projectiles = [];
+    this.clearTransientCombatState();
     this.smokeClouds = this.smokeClouds.filter((s) => s.sectorId === targetSectorId);
 
     this.currentSectorId = targetSectorId;
@@ -848,6 +866,9 @@ export class World {
   async deserialize(data) {
     if (!data) return;
 
+    // Projectiles and delayed combat callbacks are transient and are not saved.
+    // Discard them before replacing the entity graph from the save.
+    this.clearTransientCombatState();
     this._nextEntityId = data.nextEntityId || 1;
 
     this.currentSectorId = data.currentSectorId || SAFE_ZONE.sectorId;

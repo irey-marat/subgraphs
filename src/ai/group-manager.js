@@ -30,19 +30,30 @@ export class GroupManager {
     const newBotToGroup = new Map();
     const nextMemberships = [];
 
-    // Build the current proximity clusters first. Group identity is persistent:
-    // routine 2-second membership refreshes must not create a brand-new group.
-    for (const bot of bots) {
-      if (assigned.has(bot.id)) continue;
-      const members = new Set([bot.id]);
-      assigned.add(bot.id);
+    // Build proximity clusters as connected components. A bot can connect two
+    // nearby subgroups, so membership must be transitive (A-B and B-C means
+    // A, B and C belong to the same group even if A-C exceeds GROUP_RANGE).
+    // Sorting makes cluster discovery independent of entity insertion order.
+    bots.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    for (const seed of bots) {
+      if (assigned.has(seed.id)) continue;
+      const members = new Set();
+      const queue = [seed];
+      assigned.add(seed.id);
 
-      for (const other of bots) {
-        if (assigned.has(other.id) || other === bot) continue;
-        const d = Math.max(Math.abs(other.gx - bot.gx), Math.abs(other.gy - bot.gy));
-        if (d <= GROUP_CONFIG.GROUP_RANGE) {
-          members.add(other.id);
-          assigned.add(other.id);
+      for (let cursor = 0; cursor < queue.length; cursor++) {
+        const current = queue[cursor];
+        members.add(current.id);
+        for (const candidate of bots) {
+          if (assigned.has(candidate.id)) continue;
+          const d = Math.max(
+            Math.abs(candidate.gx - current.gx),
+            Math.abs(candidate.gy - current.gy)
+          );
+          if (d <= GROUP_CONFIG.GROUP_RANGE) {
+            assigned.add(candidate.id);
+            queue.push(candidate);
+          }
         }
       }
       nextMemberships.push(members);
