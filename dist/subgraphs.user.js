@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gwars.io -- subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-12-01
+// @version      2026-12-02
 // @description  Subgraphs/Недографы. Игра, основанная на gwars.io
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -526,7 +526,7 @@
   };
   const GROUP_CONFIG = {
     GROUP_RANGE: 14,
-    ROLE_REASSIGN_INTERVAL_MS: 1e4,
+    MAX_FLANKERS: 1,
     MAX_SUPPRESSORS: 3,
     RESERVATION_DURATION_MS: 4e3,
     SHARED_LAST_SEEN_CONF_THRESHOLD: 0.75,
@@ -1310,22 +1310,28 @@
     constructor(world) {
       this.world = world;
       this.soundEvents = [];
+      this.nextSoundId = 1;
     }
     emitSound(gx, gy, loudness, type, source) {
-      this.soundEvents.push({
+      const event = {
+        id: this.nextSoundId++,
         gx,
         gy,
         loudness,
         type,
         source,
+        sourceId: source?.id ?? null,
         time: performance.now()
-      });
+      };
+      this.soundEvents.push(event);
+      return event.id;
     }
-    getSoundAt(targetGx, targetGy, now) {
+    getSoundsAt(targetGx, targetGy, now, { excludeSource = null, excludeIds = null } = {}) {
       this.soundEvents = this.soundEvents.filter((s) => now - s.time < SOUND_MAX_AGE);
-      let loudest = null;
-      for (let i = 0; i < this.soundEvents.length; i++) {
-        const sound = this.soundEvents[i];
+      const heard = [];
+      for (const sound of this.soundEvents) {
+        if (sound.source === excludeSource || excludeSource?.id != null && sound.sourceId === excludeSource.id) continue;
+        if (excludeIds?.has(sound.id)) continue;
         const dx = sound.gx - targetGx;
         const dy = sound.gy - targetGy;
         const distance = Math.hypot(dx, dy);
@@ -1333,22 +1339,28 @@
         let heardLoudness = sound.loudness * (1 - distance / SOUND_MAX_RANGE);
         const attenuation = this.world.grid.getSoundAttenuation(sound.gx, sound.gy, targetGx, targetGy);
         heardLoudness *= attenuation;
-        if (heardLoudness > 0.05 && (loudest === null || heardLoudness > loudest.heardLoudness)) {
-          loudest = {
-            gx: sound.gx,
-            gy: sound.gy,
-            loudness: sound.loudness,
-            heardLoudness,
-            type: sound.type,
-            source: sound.source
-          };
-        }
+        if (heardLoudness <= 0.05) continue;
+        heard.push({
+          id: sound.id,
+          gx: sound.gx,
+          gy: sound.gy,
+          loudness: sound.loudness,
+          heardLoudness,
+          type: sound.type,
+          source: sound.source,
+          sourceId: sound.sourceId,
+          time: sound.time
+        });
       }
-      return loudest;
+      heard.sort((a, b) => b.heardLoudness - a.heardLoudness || b.time - a.time);
+      return heard;
     }
-    getActiveSounds() {
-      const now = performance.now();
-      return this.soundEvents.filter((s) => now - s.time < 500);
+    getSoundAt(targetGx, targetGy, now, options = {}) {
+      return this.getSoundsAt(targetGx, targetGy, now, options)[0] || null;
+    }
+    getActiveSounds(now = performance.now()) {
+      this.soundEvents = this.soundEvents.filter((s) => now - s.time < 500);
+      return this.soundEvents.slice();
     }
     clear() {
       this.soundEvents = [];
@@ -1613,6 +1625,7 @@
       this.botToGroup = /* @__PURE__ */ new Map();
       this.nextGroupId = 1;
       this.lastUpdate = 0;
+      this.unsubscribeDeath = this.world.eventBus?.on("entity:died", (event) => this.handleEntityDeath(event)) || null;
     }
     updateGroups(now) {
       if (now - this.lastUpdate < 2e3) return;
@@ -1629,23 +1642,21 @@
       const newBotToGroup = /* @__PURE__ */ new Map();
       const nextMemberships = [];
       bots.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+      const byId = new Map(bots.map((bot) => [bot.id, bot]));
       for (const seed of bots) {
         if (assigned.has(seed.id)) continue;
-        const members = /* @__PURE__ */ new Set();
-        const queue = [seed];
+        const members = /* @__PURE__ */ new Set([seed.id]);
+        const queue = [seed.id];
         assigned.add(seed.id);
-        for (let cursor = 0; cursor < queue.length; cursor++) {
-          const current = queue[cursor];
-          members.add(current.id);
-          for (const candidate of bots) {
-            if (assigned.has(candidate.id)) continue;
-            const d = Math.max(
-              Math.abs(candidate.gx - current.gx),
-              Math.abs(candidate.gy - current.gy)
-            );
+        while (queue.length) {
+          const current = byId.get(queue.shift());
+          for (const other of bots) {
+            if (assigned.has(other.id)) continue;
+            const d = Math.max(Math.abs(other.gx - current.gx), Math.abs(other.gy - current.gy));
             if (d <= GROUP_CONFIG.GROUP_RANGE) {
-              assigned.add(candidate.id);
-              queue.push(candidate);
+              assigned.add(other.id);
+              members.add(other.id);
+              queue.push(other.id);
             }
           }
         }
@@ -1694,10 +1705,74 @@
       for (const group of this.groups.values()) {
         this.cleanupReservations(group, now);
         this.cleanupActionLog(group, now);
-        if (group.roles.size === 0 || now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
-          this.assignRoles(group, now);
-          group.lastRoleAssign = now;
+        this.assignRoles(group, now);
+        group.lastRoleAssign = now;
+      }
+    }
+    canWitnessDeath(observer, deceased, now) {
+      if (!observer || !deceased || observer === deceased || !observer.isAlive || !observer.botBrain) return false;
+      const dx = deceased.gx - observer.gx;
+      const dy = deceased.gy - observer.gy;
+      const distance = Math.hypot(dx, dy);
+      if (distance > AI_CONFIG.VISION_RANGE) return false;
+      if (!this.world.losCache.hasLineOfSight(
+        this.world.grid,
+        observer.gx,
+        observer.gy,
+        deceased.gx,
+        deceased.gy,
+        now
+      )) return false;
+      const targetAngle = Math.atan2(dy, dx);
+      let angleDiff = Math.abs(targetAngle - observer.facingAngle);
+      angleDiff = Math.min(angleDiff, Math.PI * 2 - angleDiff);
+      return angleDiff <= AI_CONFIG.PERIPHERAL_FOV / 2;
+    }
+    handleEntityDeath(event) {
+      if (!event?.entity) return;
+      const deceased = event.entity;
+      const now = event.time || performance.now();
+      const oldGroup = this.getGroupForBot(deceased);
+      const oldGroupId = oldGroup?.id || null;
+      if (oldGroup) {
+        oldGroup.members.delete(deceased.id);
+        oldGroup.roles.delete(deceased.id);
+        for (const [key, reservation] of oldGroup.reservations) {
+          if (reservation.botId === deceased.id) oldGroup.reservations.delete(key);
         }
+        oldGroup.actionLog.push({
+          botId: deceased.id,
+          type: "member_died",
+          data: { gx: event.gx, gy: event.gy, sourceId: event.source?.id || null },
+          time: now
+        });
+        if (oldGroup.members.size === 0) this.groups.delete(oldGroup.id);
+        else this.assignRoles(oldGroup, now);
+      }
+      this.botToGroup.delete(deceased.id);
+      for (const observer of this.world.entities.values()) {
+        if (!this.canWitnessDeath(observer, deceased, now)) continue;
+        const relation = this.world.getRelation(observer, deceased);
+        if (relation === "neutral") continue;
+        let observedSource = null;
+        if (event.source && event.source !== observer && event.source.isAlive) {
+          const sx = event.source.gx - observer.gx;
+          const sy = event.source.gy - observer.gy;
+          if (Math.hypot(sx, sy) <= AI_CONFIG.VISION_RANGE && this.world.losCache.hasLineOfSight(
+            this.world.grid,
+            observer.gx,
+            observer.gy,
+            event.source.gx,
+            event.source.gy,
+            now
+          )) {
+            const sourceAngle = Math.atan2(sy, sx);
+            let sourceAngleDiff = Math.abs(sourceAngle - observer.facingAngle);
+            sourceAngleDiff = Math.min(sourceAngleDiff, Math.PI * 2 - sourceAngleDiff);
+            if (sourceAngleDiff <= AI_CONFIG.PERIPHERAL_FOV / 2) observedSource = event.source;
+          }
+        }
+        observer.botBrain.onEntityDeath?.({ ...event, source: observedSource, groupId: oldGroupId }, relation);
       }
     }
     cleanupReservations(group, now) {
@@ -1725,47 +1800,56 @@
       const bots = [];
       for (const memberId of group.members) {
         const bot = this.world.entities.get(memberId);
-        if (!bot || !bot.isAlive || !bot.botBrain) continue;
+        if (!bot || !bot.isAlive || !bot.botBrain) {
+          group.roles.delete(memberId);
+          continue;
+        }
         bots.push(bot);
       }
       if (bots.length === 0) {
         group.roles.clear();
         return;
       }
-      const sharedLK = group.sharedLastKnown;
-      const sorted = bots.slice().sort((a, b) => {
-        const aDist = sharedLK ? Math.max(Math.abs(a.gx - sharedLK.gx), Math.abs(a.gy - sharedLK.gy)) : 0;
-        const bDist = sharedLK ? Math.max(Math.abs(b.gx - sharedLK.gx), Math.abs(b.gy - sharedLK.gy)) : 0;
-        return aDist - bDist;
-      });
-      const scored = sorted.map((bot) => {
-        const p = bot.botBrain.personality;
+      const aliveIds = new Set(bots.map((bot) => bot.id));
+      for (const id of group.roles.keys()) if (!aliveIds.has(id)) group.roles.delete(id);
+      const assigned = /* @__PURE__ */ new Set([...group.roles.keys()]);
+      const scored = bots.map((bot) => {
+        const p = bot.botBrain.personality || {};
         const weapon = bot.getActiveWeapon();
         const weaponId = weapon ? weapon.id : "";
         const inCover = !!bot.botBrain.coverPosition;
-        const suppressScore = p.aggression * 1 + (weaponId === "pkm" ? 1.5 : 0) + (weaponId === "ak47" ? 0.8 : 0) + (weaponId === "ppsh41" ? 0.5 : 0) + (inCover ? 0.5 : 0);
-        const flankScore = p.aggression * 0.8 + (weaponId === "saiga12" ? 1.2 : 0) + (weaponId === "ppsh41" ? 0.8 : 0) + (p.caution < 0.4 ? 0.5 : 0);
-        const anchorScore = p.discipline * 1.2 + (weaponId === "svd" ? 1.2 : 0) + (inCover ? 1 : 0);
-        return { bot, suppressScore, flankScore, anchorScore };
+        return {
+          bot,
+          suppressScore: (p.aggression || 0) + (weaponId === "pkm" ? 1.5 : 0) + (weaponId === "ak47" ? 0.8 : 0) + (weaponId === "ppsh41" ? 0.5 : 0) + (inCover ? 0.5 : 0),
+          flankScore: (p.aggression || 0) * 0.8 + (weaponId === "saiga12" ? 1.2 : 0) + (weaponId === "ppsh41" ? 0.8 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
+          anchorScore: (p.discipline || 0) * 1.2 + (weaponId === "svd" ? 1.2 : 0) + (inCover ? 1 : 0)
+        };
       });
-      const assigned = /* @__PURE__ */ new Set();
-      const assignBest = (scoreKey, role, candidates = scored) => {
-        const candidate = candidates.filter((entry) => !assigned.has(entry.bot.id)).sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
-        if (!candidate) return null;
+      const counts = () => {
+        const result = { [GROUP_ROLE.ANCHOR]: 0, [GROUP_ROLE.FLANK]: 0, [GROUP_ROLE.SUPPRESS]: 0 };
+        for (const role of group.roles.values()) if (result[role] !== void 0) result[role]++;
+        return result;
+      };
+      const assignBest = (scoreKey, role) => {
+        const candidate = scored.filter((entry) => !assigned.has(entry.bot.id)).sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
+        if (!candidate) return false;
         group.roles.set(candidate.bot.id, role);
         assigned.add(candidate.bot.id);
-        return candidate;
+        return true;
       };
-      group.roles.clear();
-      assignBest("anchorScore", GROUP_ROLE.ANCHOR);
-      if (scored.length >= 3) assignBest("flankScore", GROUP_ROLE.FLANK);
-      const suppressorLimit = Math.min(
-        GROUP_CONFIG.MAX_SUPPRESSORS,
-        Math.max(0, scored.length - assigned.size)
-      );
-      for (let i = 0; i < suppressorLimit; i++) {
-        assignBest("suppressScore", GROUP_ROLE.SUPPRESS);
+      let roleCounts = counts();
+      if (roleCounts[GROUP_ROLE.ANCHOR] === 0) assignBest("anchorScore", GROUP_ROLE.ANCHOR);
+      roleCounts = counts();
+      if (bots.length >= 3 && roleCounts[GROUP_ROLE.FLANK] < GROUP_CONFIG.MAX_FLANKERS) {
+        assignBest("flankScore", GROUP_ROLE.FLANK);
       }
+      roleCounts = counts();
+      const remaining = bots.length - assigned.size;
+      const suppressorsToAdd = Math.min(
+        Math.max(0, GROUP_CONFIG.MAX_SUPPRESSORS - roleCounts[GROUP_ROLE.SUPPRESS]),
+        Math.max(0, remaining - (roleCounts[GROUP_ROLE.ANCHOR] === 0 ? 1 : 0))
+      );
+      for (let i = 0; i < suppressorsToAdd; i++) assignBest("suppressScore", GROUP_ROLE.SUPPRESS);
       for (const entry of scored) {
         if (!assigned.has(entry.bot.id)) {
           group.roles.set(entry.bot.id, GROUP_ROLE.ANCHOR);
@@ -2134,16 +2218,22 @@
       this.patrolIndex = 0;
       this.patrolPauseUntil = 0;
       this.lastSeenPlayerPos = null;
+      this.lastHeardSound = null;
+      this.lastRadioContact = null;
       this.alertPosition = null;
       this.alertStartTime = 0;
       this.coverPosition = null;
       this.firingPosition = null;
       this.flankPosition = null;
       this.flankTargetAnchor = null;
+      this.flankRetryAfter = 0;
       this.searchPhase = null;
       this.searchPhaseStart = 0;
       this.interest = 0;
       this.lastInterestDecay = performance.now();
+      this.lastAwarenessDecay = this.lastInterestDecay;
+      this.heardSoundIds = /* @__PURE__ */ new Set();
+      this.perceptionSnapshot = null;
       this.lastThinkTime = 0;
       this.lastMoveTime = 0;
       this.lastStrafeTime = 0;
@@ -2263,6 +2353,16 @@
           ageMs: ageOf(this.lastSeenPlayerPos.time),
           conf: this.lastSeenPlayerPos.conf || 0.9
         } : null,
+        lastHeardSound: this.lastHeardSound ? {
+          ...this.lastHeardSound,
+          ageMs: ageOf(this.lastHeardSound.time),
+          time: void 0
+        } : null,
+        lastRadioContact: this.lastRadioContact ? {
+          ...this.lastRadioContact,
+          ageMs: ageOf(this.lastRadioContact.time),
+          time: void 0
+        } : null,
         alertPosition: this.alertPosition,
         coverPosition: this.coverPosition,
         firingPosition: this.firingPosition,
@@ -2301,6 +2401,18 @@
         else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : pos.time || now;
         delete pos.ageMs;
         this.lastSeenPlayerPos = pos;
+      }
+      if (data.lastHeardSound) {
+        const sound = { ...data.lastHeardSound };
+        sound.time = sound.ageMs !== void 0 ? restoreAge(sound.ageMs) : restoreLegacyTimestamp(sound.time);
+        delete sound.ageMs;
+        this.lastHeardSound = sound;
+      }
+      if (data.lastRadioContact) {
+        const contact = { ...data.lastRadioContact };
+        contact.time = contact.ageMs !== void 0 ? restoreAge(contact.ageMs) : restoreLegacyTimestamp(contact.time);
+        delete contact.ageMs;
+        this.lastRadioContact = contact;
       }
       if (data.alertPosition) this.alertPosition = data.alertPosition;
       if (data.coverPosition) this.coverPosition = data.coverPosition;
@@ -2424,12 +2536,37 @@
       }
       return { gx: predGx, gy: predGy };
     }
+    capturePerception(now) {
+      const player = this.world.player;
+      const playerAlive = !!(player && player.isAlive);
+      const detectionChance = playerAlive ? this.getDetectionChance() : 0;
+      const playerVisible = playerAlive && Math.random() < detectionChance;
+      const sounds = this.hearSounds(now);
+      this.perceptionSnapshot = {
+        time: now,
+        playerAlive,
+        detectionChance,
+        playerVisible,
+        visiblePlayer: playerVisible ? { gx: player.gx, gy: player.gy } : null,
+        sounds,
+        sound: sounds[0] || { heard: false, interestGain: 0, awarenessGain: 0 }
+      };
+      return this.perceptionSnapshot;
+    }
+    getPerception(now = performance.now()) {
+      if (!this.perceptionSnapshot || this.perceptionSnapshot.time !== now) {
+        return this.capturePerception(now);
+      }
+      return this.perceptionSnapshot;
+    }
     updateAwareness(now) {
       const player = this.world.player;
       let gain = 0;
-      const playerVisible = this.canSeePlayer();
+      const perception = this.getPerception(now);
+      const playerVisible = perception.playerVisible;
+      const observedPlayer = perception.visiblePlayer;
       if (playerVisible && player && player.isAlive) {
-        const detection = this.getDetectionChance();
+        const detection = perception.detectionChance;
         const baseGain = 4 + detection * 18;
         let fovMult = 1;
         if (detection < 0.3) fovMult = 0.5;
@@ -2442,17 +2579,25 @@
           shotBonus = 12;
         }
         gain = baseGain * fovMult * moveMult + shotBonus;
-        this.lastSeenPlayerPos = { gx: player.gx, gy: player.gy, time: now, conf: 0.9 };
-        this.publishSharedLastKnown({ gx: player.gx, gy: player.gy, time: now, conf: 0.9 });
+        this.lastSeenPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 };
+        this.publishSharedLastKnown({ gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 });
       }
-      const sound = this.hearSound();
-      if (sound.heard) {
-        gain += sound.awarenessGain;
-        if (!this.lastSeenPlayerPos || sound.conf > (this.lastSeenPlayerPos.conf || 0.9) * 0.9) {
-          this.lastSeenPlayerPos = { gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf };
-          if (sound.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD) {
-            this.publishSharedLastKnown({ gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf });
-          }
+      const sounds = perception.sounds || (perception.sound?.heard ? [perception.sound] : []);
+      if (sounds.length) {
+        const soundGain = sounds.reduce((sum, sound, index) => sum + sound.awarenessGain / (1 + index * 0.65), 0);
+        gain += Math.min(28, soundGain);
+        const newest = sounds.reduce((best, sound) => !best || sound.time > best.time ? sound : best, null);
+        if (newest && (!this.lastHeardSound || newest.time >= this.lastHeardSound.time)) {
+          this.lastHeardSound = {
+            gx: newest.estGx,
+            gy: newest.estGy,
+            time: newest.time,
+            conf: newest.conf,
+            type: newest.type,
+            sourceId: newest.sourceId,
+            intensity: newest.intensity,
+            evidence: "sound"
+          };
         }
       }
       const shared = this.getGroupSharedLastKnown();
@@ -2468,11 +2613,37 @@
       let decay = AWARENESS_PATROL_DECAY;
       if (this.state === AI_STATE.COMBAT) decay = AWARENESS_COMBAT_DECAY;
       else if (this.state === AI_STATE.ALERT) decay = AWARENESS_ALERT_DECAY;
-      const dt = Math.min(0.5, (now - this.lastInterestDecay) / 1e3);
+      const dt = Math.min(0.5, Math.max(0, (now - this.lastAwarenessDecay) / 1e3));
+      this.lastAwarenessDecay = now;
       this.awareness = Math.max(0, this.awareness - decay * dt);
     }
-    getAwarenessState() {
-      if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (this.hasLineOfSightTo(this.lastSeenPlayerPos?.gx ?? -1, this.lastSeenPlayerPos?.gy ?? -1) || this.lastSeenPlayerPos && performance.now() - this.lastSeenPlayerPos.time < 3e3)) {
+    getInvestigationContact(now = performance.now()) {
+      const candidates = [];
+      if (this.lastSeenPlayerPos) {
+        const age = Math.max(0, now - this.lastSeenPlayerPos.time);
+        if (age <= LOST_TARGET_PATROL_MS) {
+          candidates.push({ ...this.lastSeenPlayerPos, evidence: "direct", age, score: (this.lastSeenPlayerPos.conf || 0.9) * Math.exp(-age / 5e3) });
+        }
+      }
+      if (this.lastRadioContact) {
+        const age = Math.max(0, now - this.lastRadioContact.time);
+        if (age <= 6e3) {
+          candidates.push({ ...this.lastRadioContact, age, score: (this.lastRadioContact.conf || 0.65) * Math.exp(-age / 3500) });
+        }
+      }
+      if (this.lastHeardSound) {
+        const age = Math.max(0, now - this.lastHeardSound.time);
+        if (age <= 4e3) {
+          candidates.push({ ...this.lastHeardSound, age, score: (this.lastHeardSound.conf || 0.25) * Math.exp(-age / 2200) });
+        }
+      }
+      if (!candidates.length) return null;
+      candidates.sort((a, b) => b.score - a.score || b.time - a.time);
+      return candidates[0];
+    }
+    getAwarenessState(now = performance.now()) {
+      const perception = this.getPerception(now);
+      if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (perception.playerVisible || this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 3e3)) {
         return "combat";
       }
       if (this.awareness >= AWARENESS_ALERT_THRESHOLD) {
@@ -2482,11 +2653,14 @@
     }
     assessSituation(now) {
       const player = this.world.player;
-      const playerAlive = player && player.isAlive;
-      const playerVisible = playerAlive && this.canSeePlayer();
+      const perception = this.getPerception(now);
+      const playerAlive = perception.playerAlive;
+      const playerVisible = perception.playerVisible;
       const lastSeenFresh = this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 3e3;
       const lastSeenAge = this.lastSeenPlayerPos ? now - this.lastSeenPlayerPos.time : Infinity;
-      const distance = playerAlive ? this.entity.getDistanceTo(player.gx, player.gy, "euclidean") : Infinity;
+      const knownTarget = playerVisible ? { gx: player.gx, gy: player.gy } : this.lastSeenPlayerPos && lastSeenFresh ? this.lastSeenPlayerPos : null;
+      const distance = knownTarget ? this.entity.getDistanceTo(knownTarget.gx, knownTarget.gy, "euclidean") : Infinity;
+      const investigationContact = this.getInvestigationContact(now);
       const hpPercent = this.entity.hp / this.entity.maxHp;
       const suppression = this.entity.suppression;
       const weapon = this.entity.getActiveWeapon();
@@ -2498,13 +2672,16 @@
         lastSeenFresh,
         lastSeenAge,
         distance,
+        investigationContact,
+        investigationFresh: !!investigationContact && investigationContact.age < LOST_TARGET_PATROL_MS,
+        investigationPosition: investigationContact ? { gx: investigationContact.gx, gy: investigationContact.gy } : null,
         hpPercent,
         suppression,
         weapon,
         preferred,
         weaponRange,
         awareness: this.awareness,
-        awarenessState: this.getAwarenessState(),
+        awarenessState: this.getAwarenessState(now),
         role: this.getGroupRole(),
         sharedLastKnown: this.getGroupSharedLastKnown(),
         context: this.readContext()
@@ -2529,7 +2706,7 @@
       if (situation.suppression > 0.55 || situation.hpPercent < 0.35) {
         scores[INTENT.FALL_BACK] += 50 + p.caution * 40;
       }
-      if (situation.lastSeenAge < LOST_TARGET_SEARCH_MS && !hasLOS) {
+      if ((situation.lastSeenAge < LOST_TARGET_SEARCH_MS || situation.investigationFresh) && !hasLOS) {
         scores[INTENT.SEARCH] += 35 + p.aggression * 15;
         scores[INTENT.HOLD] += 10 * p.discipline;
       }
@@ -2723,48 +2900,72 @@
       const loudnessFactor = 1.4 - loudness * 0.9;
       return Math.max(0.8, Math.min(9, base * loudnessFactor * typeMult));
     }
-    hearSound() {
-      const now = performance.now();
-      const sound = this.world.soundManager.getSoundAt(
-        this.entity.gx,
-        this.entity.gy,
-        now
-      );
-      if (!sound || sound.heardLoudness < 0.05) {
-        return { heard: false, interestGain: 0, awarenessGain: 0 };
+    hearSounds(now = performance.now()) {
+      const soundManager = this.world.soundManager;
+      const sounds = soundManager.getSoundsAt ? soundManager.getSoundsAt(this.entity.gx, this.entity.gy, now, {
+        excludeSource: this.entity,
+        excludeIds: this.heardSoundIds
+      }) : [soundManager.getSoundAt(this.entity.gx, this.entity.gy, now, {
+        excludeSource: this.entity,
+        excludeIds: this.heardSoundIds
+      })].filter(Boolean);
+      const activeIds = Array.isArray(soundManager.soundEvents) ? new Set(soundManager.soundEvents.map((event) => event.id)) : null;
+      if (activeIds) {
+        for (const id of this.heardSoundIds) {
+          if (!activeIds.has(id)) this.heardSoundIds.delete(id);
+        }
       }
-      const dx = sound.gx - this.entity.gx;
-      const dy = sound.gy - this.entity.gy;
-      const distance = Math.hypot(dx, dy);
-      const err = this.soundErrorRadius(sound.loudness, distance, sound.type);
-      const angle = Math.random() * Math.PI * 2;
-      const r = Math.random() * err;
-      const estGx = Math.round(sound.gx + Math.cos(angle) * r);
-      const estGy = Math.round(sound.gy + Math.sin(angle) * r);
-      const attenuation = sound.heardLoudness / Math.max(0.01, sound.loudness);
-      let conf = Math.min(0.95, Math.max(0.05, sound.loudness * (1 - distance / SOUND_MAX_RANGE) * attenuation));
-      const age = now - (sound.time || now);
-      conf *= Math.exp(-age / 2500);
-      conf = Math.max(0.05, Math.min(0.95, conf));
-      let awarenessGain = 6;
-      if (sound.type === "explosion") awarenessGain = 18;
-      else if (sound.type === "gunshot") awarenessGain = 12;
-      else if (sound.type === "footstep") awarenessGain = 5;
-      awarenessGain *= conf;
-      let interestGain = INTEREST_FACTORS.SOUND_GUNSHOT * sound.heardLoudness;
-      if (sound.type === "explosion") interestGain = INTEREST_FACTORS.SOUND_EXPLOSION * sound.heardLoudness;
-      return {
-        heard: true,
-        gx: sound.gx,
-        gy: sound.gy,
-        estGx,
-        estGy,
-        conf,
-        type: sound.type,
-        intensity: sound.heardLoudness,
-        interestGain,
-        awarenessGain
-      };
+      const sector = this.world.grid?.sector || null;
+      const heard = [];
+      for (const sound of sounds) {
+        if (!sound || sound.heardLoudness < 0.05) continue;
+        this.heardSoundIds.add(sound.id);
+        const dx = sound.gx - this.entity.gx;
+        const dy = sound.gy - this.entity.gy;
+        const distance = Math.hypot(dx, dy);
+        const err = this.soundErrorRadius(sound.loudness, distance, sound.type);
+        const angle = Math.random() * Math.PI * 2;
+        const radius = Math.random() * err;
+        let estGx = Math.round(sound.gx + Math.cos(angle) * radius);
+        let estGy = Math.round(sound.gy + Math.sin(angle) * radius);
+        if (sector) {
+          estGx = Math.max(0, Math.min(sector.width - 1, estGx));
+          estGy = Math.max(0, Math.min(sector.height - 1, estGy));
+        }
+        const attenuation = sound.heardLoudness / Math.max(0.01, sound.loudness);
+        let conf = Math.min(0.95, Math.max(0.05, sound.loudness * (1 - distance / SOUND_MAX_RANGE) * attenuation));
+        const age = Math.max(0, now - sound.time);
+        conf *= Math.exp(-age / 2500);
+        conf = Math.max(0.01, Math.min(0.95, conf));
+        let awarenessGain = 6;
+        if (sound.type === "explosion") awarenessGain = 18;
+        else if (sound.type === "gunshot") awarenessGain = 12;
+        else if (sound.type === "footstep") awarenessGain = 5;
+        awarenessGain *= conf;
+        let interestGain = INTEREST_FACTORS.SOUND_GUNSHOT * sound.heardLoudness;
+        if (sound.type === "explosion") interestGain = INTEREST_FACTORS.SOUND_EXPLOSION * sound.heardLoudness;
+        heard.push({
+          heard: true,
+          gx: sound.gx,
+          gy: sound.gy,
+          estGx,
+          estGy,
+          conf,
+          id: sound.id,
+          source: sound.source,
+          sourceId: sound.sourceId,
+          time: sound.time,
+          ageMs: age,
+          type: sound.type,
+          intensity: sound.heardLoudness,
+          interestGain,
+          awarenessGain
+        });
+      }
+      return heard;
+    }
+    hearSound(now = performance.now()) {
+      return this.hearSounds(now)[0] || { heard: false, interestGain: 0, awarenessGain: 0 };
     }
     sendRadioMessage(type, data, targetBot = null) {
       this.world.radioManager.send(this, type, data, targetBot);
@@ -2796,16 +2997,24 @@
       const now = performance.now();
       switch (msg.type) {
         case RADIO_MSG_TYPE.SPOTTED_PLAYER:
-          if (!this.lastSeenPlayerPos || msg.time > this.lastSeenPlayerPos.time) {
-            this.lastSeenPlayerPos = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.85 };
+          if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+            this.lastRadioContact = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.72, evidence: "radio_spotted", senderId: msg.sender?.id ?? null };
             this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
             this.awareness = Math.min(AWARENESS_MAX, this.awareness + 8);
             this.forceThink();
           }
           break;
+        case RADIO_MSG_TYPE.HEARD_SHOT:
+          if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+            this.lastRadioContact = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.42, evidence: "radio_heard_shot", senderId: msg.sender?.id ?? null };
+            this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 0.5);
+            this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
+            this.forceThink();
+          }
+          break;
         case RADIO_MSG_TYPE.UNDER_FIRE:
-          if (!this.lastSeenPlayerPos || msg.time > this.lastSeenPlayerPos.time - 1e3) {
-            this.lastSeenPlayerPos = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.85 };
+          if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+            this.lastRadioContact = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.78, evidence: "radio_under_fire", senderId: msg.sender?.id ?? null };
             this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
             this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
             this.forceThink();
@@ -2850,18 +3059,57 @@
       for (let i = 1; i < cells.length - 1; i++) {
         const cell = cells[i];
         for (const ally of this.world.entities.values()) {
-          if (ally === this.entity || ally.isPlayer) continue;
-          if (!ally.isAlive) continue;
+          if (ally === this.entity || !ally.isAlive) continue;
+          if (this.world.getRelation(this.entity, ally) !== "friendly") continue;
           if (ally.gx === cell.x && ally.gy === cell.y) return ally;
         }
       }
       return null;
     }
+    // Check the full possible shot corridor, including weapon spread and cells
+    // beyond the aim point. Projectiles continue along their direction until
+    // they hit something or exhaust weapon range; the aim cell is not a hard stop.
+    isFriendlyInShotCorridor(tx, ty, weapon = this.entity.getActiveWeapon()) {
+      if (!weapon) return null;
+      const startX = this.entity.gx + 0.5;
+      const startY = this.entity.gy + 0.5;
+      const dx = tx + 0.5 - startX;
+      const dy = ty + 0.5 - startY;
+      const length = Math.hypot(dx, dy);
+      if (length <= 0) return null;
+      const dirX = dx / length;
+      const dirY = dy / length;
+      const accuracy = this.entity.calculateAccuracy(weapon);
+      const ammo = AMMUNITION_TYPES[weapon.ammoId];
+      const pellets = ammo?.pellets || 1;
+      const spreadMultiplier = weapon.recoilSpreadMultiplier || 0.5;
+      let halfAngle;
+      if (pellets > 1) {
+        const stateScale = 1 + (1 - accuracy) * 0.5 + this.entity.bloom * 0.25;
+        halfAngle = (weapon.pelletSpread || 0.38) * stateScale * 0.5;
+      } else {
+        const spreadAngle = (1 - accuracy) * 0.35 + this.entity.bloom * spreadMultiplier + this.entity.recoil * 0.08 * spreadMultiplier;
+        halfAngle = spreadAngle * 0.5;
+      }
+      const bodyRadius = Math.SQRT1_2 + 0.08;
+      const maxAlong = weapon.range;
+      for (const ally of this.world.entities.values()) {
+        if (ally === this.entity || !ally.isAlive) continue;
+        if (this.world.getRelation(this.entity, ally) !== "friendly") continue;
+        const relX = ally.gx + 0.5 - startX;
+        const relY = ally.gy + 0.5 - startY;
+        const along = relX * dirX + relY * dirY;
+        if (along <= 0 || along > maxAlong) continue;
+        const perpendicular = Math.abs(relX * dirY - relY * dirX);
+        const corridorRadius = bodyRadius + Math.tan(halfAngle) * along;
+        if (perpendicular <= corridorRadius) return ally;
+      }
+      return null;
+    }
     isFriendlyInBlastRadius(tx, ty, radius, excludeTarget = null) {
       for (const ally of this.world.entities.values()) {
-        if (ally === this.entity || ally.isPlayer) continue;
-        if (ally === excludeTarget) continue;
-        if (!ally.isAlive) continue;
+        if (ally === this.entity || ally === excludeTarget || !ally.isAlive) continue;
+        if (this.world.getRelation(this.entity, ally) !== "friendly") continue;
         const dist = Math.max(Math.abs(ally.gx - tx), Math.abs(ally.gy - ty));
         if (dist <= radius) return ally;
       }
@@ -2887,9 +3135,50 @@
       const dist = Math.max(Math.abs(this.entity.gx - targetGx), Math.abs(this.entity.gy - targetGy));
       return dist <= radius;
     }
+    onEntityDeath(event, relation) {
+      const now = event?.time || performance.now();
+      if (relation === "friendly") {
+        this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
+        this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
+        this.logEvent("ally_died", {
+          entityId: event.entityId,
+          gx: event.gx,
+          gy: event.gy,
+          groupId: event.groupId,
+          killerId: event.source?.id || null,
+          time: now
+        });
+        if (event.source && this.world.getRelation(this.entity, event.source) === "hostile") {
+          this.logEvent("hostile_witnessed_ally_death", { fromGx: event.source.gx, fromGy: event.source.gy, time: now });
+        }
+      } else if (relation === "hostile") {
+        this.logEvent("enemy_died", {
+          entityId: event.entityId,
+          gx: event.gx,
+          gy: event.gy,
+          killerId: event.source?.id || null,
+          time: now
+        });
+        if (event.entity === this.world.player) {
+          this.lastSeenPlayerPos = null;
+          this.awareness = Math.min(this.awareness, AWARENESS_ALERT_THRESHOLD - 1);
+          this.forceThink();
+        }
+      }
+    }
     onTakeDamage(damage, source) {
       this.interest = Math.min(100, this.interest + INTEREST_FACTORS.TAKING_DAMAGE);
       this.awareness = Math.min(AWARENESS_MAX, this.awareness + 25);
+      const sourceRelation = source ? this.world.getRelation(this.entity, source) : "unknown";
+      if (source && sourceRelation !== "hostile") {
+        this.logEvent(sourceRelation === "friendly" ? "friendly_fire_taken" : "self_or_unclassified_damage_taken", {
+          fromGx: source.gx,
+          fromGy: source.gy,
+          damage,
+          time: performance.now()
+        });
+        return;
+      }
       if (source && source.gx !== void 0) {
         this.lastSeenPlayerPos = { gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 };
         this.publishSharedLastKnown({ gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 });
@@ -2914,38 +3203,50 @@
       this.forceThink();
     }
     updateInterest(now) {
-      const playerVisible = this.canSeePlayer();
-      const sound = this.hearSound();
+      const perception = this.getPerception(now);
+      const playerVisible = perception.playerVisible;
+      const observedPlayer = perception.visiblePlayer;
+      const sounds = perception.sounds || (perception.sound?.heard ? [perception.sound] : []);
       let delta = 0;
       let lostSight = false;
-      const wasVisible = this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 2e3;
+      const wasVisible = this.wasPlayerVisible;
       if (playerVisible) {
         delta += INTEREST_FACTORS.VISUAL_CONTACT * 0.5;
-        this.lastSeenPlayerPos = { gx: this.world.player.gx, gy: this.world.player.gy, time: now, conf: 0.9 };
-        this.publishSharedLastKnown({ gx: this.world.player.gx, gy: this.world.player.gy, time: now, conf: 0.9 });
+        this.lastSeenPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 };
+        this.publishSharedLastKnown({ gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 });
         this.lostTargetTime = 0;
         this.searchTargetPos = null;
         if (now - this.lastSentSpottedTime > AI_CONFIG.RADIO_THROTTLE_MS) {
           const lp = this.lastSentPlayerPos;
-          if (!lp || lp.gx !== this.world.player.gx || lp.gy !== this.world.player.gy) {
+          if (!lp || lp.gx !== observedPlayer.gx || lp.gy !== observedPlayer.gy) {
             this.sendRadioMessage(RADIO_MSG_TYPE.SPOTTED_PLAYER, {
-              gx: this.world.player.gx,
-              gy: this.world.player.gy
+              gx: observedPlayer.gx,
+              gy: observedPlayer.gy
             });
             this.lastSentSpottedTime = now;
-            this.lastSentPlayerPos = { gx: this.world.player.gx, gy: this.world.player.gy };
+            this.lastSentPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy };
           }
         }
       } else if (wasVisible && !this.lostTargetTime) {
         lostSight = true;
         this.lostTargetTime = now;
       }
-      if (sound.heard) {
-        delta += sound.interestGain * 0.5;
-        if (!this.lastSeenPlayerPos) {
-          this.lastSeenPlayerPos = { gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf };
-          if (sound.type === "gunshot") {
-            this.sendRadioMessage(RADIO_MSG_TYPE.HEARD_SHOT, { gx: sound.estGx, gy: sound.estGy });
+      if (sounds.length) {
+        delta += Math.min(30, sounds.reduce((sum, sound, index) => sum + sound.interestGain * 0.5 / (1 + index * 0.65), 0));
+        const newest = sounds.reduce((best, sound) => !best || sound.time > best.time ? sound : best, null);
+        if (newest && (!this.lastHeardSound || newest.time >= this.lastHeardSound.time)) {
+          this.lastHeardSound = {
+            gx: newest.estGx,
+            gy: newest.estGy,
+            time: newest.time,
+            conf: newest.conf,
+            type: newest.type,
+            sourceId: newest.sourceId,
+            intensity: newest.intensity,
+            evidence: "sound"
+          };
+          if (newest.type === "gunshot") {
+            this.sendRadioMessage(RADIO_MSG_TYPE.HEARD_SHOT, { gx: newest.estGx, gy: newest.estGy });
           }
         }
       }
@@ -3069,12 +3370,13 @@
         this.lastStrafeTime = now;
       }
     }
-    findSearchPosition() {
-      if (!this.lastSeenPlayerPos) return null;
+    findSearchPosition(basePosition = null) {
+      const base = basePosition || this.getInvestigationContact();
+      if (!base) return null;
       const sector = this.world.grid.sector;
       if (!sector) return null;
-      const baseGx = this.lastSeenPlayerPos.gx;
-      const baseGy = this.lastSeenPlayerPos.gy;
+      const baseGx = base.gx;
+      const baseGy = base.gy;
       for (let attempt = 0; attempt < 8; attempt++) {
         const angle = Math.random() * Math.PI * 2;
         const radius = 1 + Math.floor(Math.random() * LOST_TARGET_SEARCH_RADIUS);
@@ -3091,8 +3393,32 @@
       }
       return false;
     }
-    findBestCover() {
-      const player = this.world.player;
+    getDirectionalCoverValue(gx, gy, threatGx, threatGy) {
+      const cells = this.world.grid.getLineCells(gx, gy, threatGx, threatGy);
+      const processed = /* @__PURE__ */ new Set();
+      let cover = 0;
+      for (let i = 1; i < cells.length - 1; i++) {
+        const obs = this.world.grid.getObstacleAtCell(cells[i].x, cells[i].y);
+        if (!obs || processed.has(obs.id)) continue;
+        processed.add(obs.id);
+        cover = Math.min(1, cover + Math.max(0, obs.coverValue || 0));
+      }
+      return cover;
+    }
+    getAdjacentCoverValue(gx, gy) {
+      let cover = 0;
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          if (dx === 0 && dy === 0) continue;
+          const obs = this.world.grid.getObstacleAtCell(gx + dx, gy + dy);
+          if (obs) cover = Math.max(cover, obs.coverValue || 0);
+        }
+      }
+      return cover;
+    }
+    findBestCover(threat = null) {
+      threat = threat || this.getInvestigationContact(performance.now());
+      if (!threat) return null;
       let best = null;
       let bestScore = -1;
       const R = AI_CONFIG.COVER_SEARCH_RADIUS;
@@ -3103,26 +3429,29 @@
           const gx = this.entity.gx + dx;
           const gy = this.entity.gy + dy;
           if (!this.world.grid.isWalkable(gx, gy, this.entity)) continue;
-          const obs = this.world.grid.getObstacleAtCell(gx, gy);
-          const cover = obs ? obs.coverValue : 0;
+          const cover = this.getDirectionalCoverValue(gx, gy, threat.gx, threat.gy);
           if (cover < 0.2) continue;
           if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
           if (this.isBadCover(gx, gy)) continue;
           const pathLen = this.findPathLength(gx, gy);
-          if (pathLen === -1) continue;
+          if (pathLen < 0) continue;
+          const lineBlocked = !this.world.losCache.hasLineOfSight(
+            this.world.grid,
+            gx,
+            gy,
+            threat.gx,
+            threat.gy,
+            now
+          );
           let score = cover / (pathLen + 1);
-          if (player && player.isAlive && !this.hasLineOfSightTo(gx, gy)) {
-            score *= 1.5;
-          }
+          if (lineBlocked) score *= 1.5;
           if (score > bestScore) {
             bestScore = score;
             best = { gx, gy };
           }
         }
       }
-      if (best && gm) {
-        gm.reserve(best, this.entity.id, now);
-      }
+      if (best && gm) gm.reserve(best, this.entity.id, now);
       return best;
     }
     findFlankPosition(targetGx, targetGy) {
@@ -3192,8 +3521,7 @@
           const gx = this.entity.gx + dx;
           const gy = this.entity.gy + dy;
           if (!this.world.grid.isWalkable(gx, gy, this.entity)) continue;
-          const obs = this.world.grid.getObstacleAtCell(gx, gy);
-          const cover = obs ? obs.coverValue : 0;
+          const cover = this.getAdjacentCoverValue(gx, gy);
           if (cover < 0.25) continue;
           if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
           if (this.isBadCover(gx, gy)) continue;
@@ -3205,11 +3533,12 @@
             targetGy,
             now
           );
+          if (!hasLOS) continue;
           const dist = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
           const distScore = Math.max(0, 1 - Math.abs(dist - preferred) / Math.max(1, preferred));
           const pathLen = this.findPathLength(gx, gy);
-          if (pathLen === -1) continue;
-          let score = (hasLOS ? 1.2 : 0.4) * cover * distScore / (pathLen + 1);
+          if (pathLen < 0) continue;
+          let score = cover * distScore / (pathLen + 1);
           if (avoid && Math.abs(gx - avoid.fromGx) <= 2 && Math.abs(gy - avoid.fromGy) <= 2) {
             score *= 0.5;
           }
@@ -3219,9 +3548,7 @@
           }
         }
       }
-      if (best && gm) {
-        gm.reserve(best, this.entity.id, now);
-      }
+      if (best && gm) gm.reserve(best, this.entity.id, now);
       return best;
     }
     findPathLength(tx, ty) {
@@ -3303,8 +3630,8 @@
       if (now - this.lastShotTime < weapon.fireRate) return;
       const distance = this.entity.getDistanceTo(player.gx, player.gy, "euclidean");
       if (distance > weapon.range) return;
-      if (this.getDetectionChance() < SHOOTING_THRESHOLD) return;
-      const friendly = this.isFriendlyInLine(player.gx, player.gy);
+      if (this.getPerception(now).detectionChance < SHOOTING_THRESHOLD) return;
+      const friendly = this.isFriendlyInShotCorridor(player.gx, player.gy, weapon);
       if (friendly) {
         this.requestAllyToMove(friendly);
         this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
@@ -3329,16 +3656,49 @@
           if (resistance >= 1) return;
         }
       }
-      const gm = this.getGroupManager();
-      if (gm && !gm.canShoot(this.entity, player.gx, player.gy, now)) {
-        return;
-      }
       const lead = this.getLeadTarget(player);
       const targetGx = lead ? lead.gx : player.gx;
       const targetGy = lead ? lead.gy : player.gy;
-      if (!this.entity.shoot(targetGx, targetGy)) return;
+      const friendlyOnLead = this.isFriendlyInShotCorridor(targetGx, targetGy, weapon);
+      if (friendlyOnLead) {
+        this.requestAllyToMove(friendlyOnLead);
+        this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
+        return;
+      }
+      const gm = this.getGroupManager();
+      if (gm && !gm.canShoot(this.entity, targetGx, targetGy, now)) return;
+      const originGx = this.entity.gx;
+      const originGy = this.entity.gy;
+      const weaponId = this.entity.currentWeaponId;
+      const shouldContinueBurst = ({ targetGx: tx, targetGy: ty, now: shotTime }) => this.canContinueBurst(tx, ty, weaponId, originGx, originGy, shotTime);
+      if (!this.entity.shoot(targetGx, targetGy, { shouldContinueBurst })) return;
       this.lastShotTime = now;
       this.logEvent("shot_fired", { fromGx: this.entity.gx, fromGy: this.entity.gy, tx: targetGx, ty: targetGy });
+    }
+    canContinueBurst(targetGx, targetGy, weaponId, originGx, originGy, now) {
+      const entity = this.entity;
+      if (!entity.isAlive || entity.isReloading || entity.currentWeaponId !== weaponId) return false;
+      if (entity.gx !== originGx || entity.gy !== originGy) return false;
+      if (now < this.holdFireUntil) return false;
+      const weapon = entity.getActiveWeapon();
+      if (!weapon || entity.getDistanceTo(targetGx, targetGy, "euclidean") > weapon.range) return false;
+      if (!this.world.losCache.hasLineOfSight(
+        this.world.grid,
+        entity.gx,
+        entity.gy,
+        targetGx,
+        targetGy,
+        now
+      )) return false;
+      const friendly = this.isFriendlyInShotCorridor(targetGx, targetGy, weapon);
+      if (friendly) {
+        this.requestAllyToMove(friendly);
+        this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
+        return false;
+      }
+      const groupManager = this.getGroupManager();
+      if (groupManager && !groupManager.canShoot(entity, targetGx, targetGy, now)) return false;
+      return true;
     }
     trySuppressiveFire(now) {
       if (now - this.lastSuppressiveFireTime < SUPPRESSIVE_FIRE_COOLDOWN_MS) return false;
@@ -3351,8 +3711,6 @@
       if (this.entity.suppression > 0.5) return false;
       if (this.entity.isReloading) return false;
       if (now - this.lastShotTime < weapon.fireRate) return false;
-      const friendly = this.isFriendlyInLine(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
-      if (friendly) return false;
       const targetGx = this.lastSeenPlayerPos.gx;
       const targetGy = this.lastSeenPlayerPos.gy;
       this.entity.smoothFaceTarget(targetGx, targetGy, now);
@@ -3373,7 +3731,14 @@
       if (now - this.suppressiveAimStartTime < 350) return false;
       const offsetX = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
       const offsetY = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
-      if (!this.entity.shoot(targetGx + offsetX, targetGy + offsetY)) return false;
+      const shotGx = targetGx + offsetX;
+      const shotGy = targetGy + offsetY;
+      if (this.isFriendlyInShotCorridor(shotGx, shotGy, weapon)) return false;
+      const originGx = this.entity.gx;
+      const originGy = this.entity.gy;
+      const weaponId = this.entity.currentWeaponId;
+      const shouldContinueBurst = ({ targetGx: tx, targetGy: ty, now: shotTime }) => this.canContinueBurst(tx, ty, weaponId, originGx, originGy, shotTime);
+      if (!this.entity.shoot(shotGx, shotGy, { shouldContinueBurst })) return false;
       this.lastSuppressiveFireTime = now;
       this.lastShotTime = now;
       this.suppressiveAimStartTime = 0;
@@ -3407,6 +3772,7 @@
     update(now) {
       if (now - this.lastThinkTime < this.getThinkInterval()) return;
       this.lastThinkTime = now;
+      this.capturePerception(now);
       this.updateInterest(now);
       this.updateAwareness(now);
       const situation = this.assessSituation(now);
@@ -3478,11 +3844,64 @@
         const d = this.entity.getDistanceTo(this.coverPosition.gx, this.coverPosition.gy, "chebyshev");
         if (d > 1) {
           this.moveToward(this.coverPosition.gx, this.coverPosition.gy);
-          return;
+        } else if (situation.playerVisible && situation.playerAlive) {
+          this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
+          this.entity.updateSpriteRotation();
+          this.tryShoot(now, situation);
+        } else if (situation.lastSeenFresh) {
+          this.trySuppressiveFire(now);
         }
+        return;
       }
-      if (situation.playerAlive) {
-        this.moveAwayFrom(this.world.player.gx, this.world.player.gy);
+      const knownThreat = this.getInvestigationContact(now);
+      if (knownThreat) this.moveAwayFrom(knownThreat.gx, knownThreat.gy);
+    }
+    executeFlankTask(now, situation) {
+      const player = this.world.player;
+      if (!player || !player.isAlive) {
+        if (this.lastSeenPlayerPos && situation.lastSeenFresh) this.trySuppressiveFire(now);
+        return;
+      }
+      const targetAnchor = { gx: player.gx, gy: player.gy };
+      const anchorChanged = !this.flankTargetAnchor || Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
+      const positionInvalid = this.flankPosition && !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy);
+      const retryDue = !this.flankPosition && now >= (this.flankRetryAfter || 0);
+      if (anchorChanged || positionInvalid || retryDue) {
+        this.flankPosition = this.findFlankPosition(player.gx, player.gy);
+        this.flankTargetAnchor = targetAnchor;
+        this.flankRetryAfter = this.flankPosition ? 0 : now + 2e3;
+      }
+      if (!this.flankPosition) {
+        this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
+        if (situation.playerVisible) {
+          this.entity.smoothFaceTarget(player.gx, player.gy, now);
+          this.entity.updateSpriteRotation();
+          this.tryShoot(now, situation);
+        } else if (situation.lastSeenFresh) {
+          this.trySuppressiveFire(now);
+        }
+        this.logEvent("flank_position_failed", { targetGx: player.gx, targetGy: player.gy });
+        return;
+      }
+      const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, "chebyshev");
+      if (flankDistance > 1) {
+        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+        this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+        return;
+      }
+      this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, this.flankPosition);
+      if (situation.playerVisible) {
+        this.entity.smoothFaceTarget(player.gx, player.gy, now);
+        this.entity.updateSpriteRotation();
+        this.tryShoot(now, situation);
+        if (this.tryThrowGrenade(now)) return;
+      } else if (situation.lastSeenFresh) {
+        const last = this.lastSeenPlayerPos;
+        if (last) {
+          this.entity.faceTarget(last.gx, last.gy);
+          this.entity.updateSpriteRotation();
+        }
+        this.trySuppressiveFire(now);
       }
     }
     executePush(now, situation) {
@@ -3492,27 +3911,18 @@
         return;
       }
       const player = this.world.player;
-      if (situation.role === GROUP_ROLE.FLANK) {
-        const targetAnchor = { gx: player.gx, gy: player.gy };
-        const anchorChanged = !this.flankTargetAnchor || Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
-        if (anchorChanged || !this.flankPosition || !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy)) {
-          this.flankPosition = this.findFlankPosition(player.gx, player.gy);
-          this.flankTargetAnchor = targetAnchor;
-        }
-        if (this.flankPosition) {
-          this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
-          const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, "chebyshev");
-          if (flankDistance > 1) {
-            this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
-            return;
-          }
-        } else {
-          this.logEvent("flank_position_failed", { targetGx: player.gx, targetGy: player.gy });
-        }
-      } else {
-        this.flankPosition = null;
-        this.flankTargetAnchor = null;
+      if (!situation.playerVisible) {
+        if (situation.investigationFresh) this.executeSearch(now, situation);
+        else this.executePatrol(now, situation);
+        return;
       }
+      if (situation.role === GROUP_ROLE.FLANK) {
+        this.executeFlankTask(now, situation);
+        return;
+      }
+      this.flankPosition = null;
+      this.flankTargetAnchor = null;
+      this.flankRetryAfter = 0;
       if (this.tryThrowGrenade(now)) return;
       if (situation.playerVisible) {
         this.entity.smoothFaceTarget(player.gx, player.gy, now);
@@ -3540,6 +3950,11 @@
       const player = this.world.player;
       const role = situation.role;
       const ctx = situation.context;
+      if (role === GROUP_ROLE.FLANK && situation.playerAlive && this.currentIntent !== INTENT.FALL_BACK) {
+        if (situation.playerVisible) this.executeFlankTask(now, situation);
+        else if (situation.investigationFresh) this.executeSearch(now, situation);
+        return;
+      }
       if (role === GROUP_ROLE.SUPPRESS) {
         this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy });
       } else if (role === GROUP_ROLE.ANCHOR) {
@@ -3569,7 +3984,8 @@
     }
     executeSearch(now, situation) {
       this.tryUseMedkit(now);
-      if (!this.lastSeenPlayerPos) {
+      const investigation = situation.investigationPosition || (this.lastSeenPlayerPos ? { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null);
+      if (!investigation) {
         this.executePatrol(now, situation);
         return;
       }
@@ -3580,7 +3996,7 @@
       const phaseElapsed = now - this.searchPhaseStart;
       if (this.searchPhase === "listen") {
         const listenDur = AI_CONFIG.LISTEN_DURATION_MIN_MS + Math.random() * (AI_CONFIG.LISTEN_DURATION_MAX_MS - AI_CONFIG.LISTEN_DURATION_MIN_MS);
-        this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+        this.entity.faceTarget(investigation.gx, investigation.gy);
         this.entity.updateSpriteRotation();
         if (phaseElapsed >= listenDur) {
           this.searchPhase = "investigate";
@@ -3591,12 +4007,12 @@
         }
         return;
       }
-      const d = this.entity.getDistanceTo(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy, "chebyshev");
+      const d = this.entity.getDistanceTo(investigation.gx, investigation.gy, "chebyshev");
       if (d > 1.5) {
-        this.moveToward(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+        this.moveToward(investigation.gx, investigation.gy);
       } else {
         if (!this.searchTargetPos) {
-          this.searchTargetPos = this.findSearchPosition();
+          this.searchTargetPos = this.findSearchPosition(investigation);
         }
         if (this.searchTargetPos) {
           const sd = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, "chebyshev");
@@ -3664,14 +4080,28 @@
     }
     isCoverInvalid() {
       if (!this.coverPosition) return true;
-      const obs = this.world.grid.getObstacleAtCell(this.coverPosition.gx, this.coverPosition.gy);
-      return !obs || obs.coverValue < 0.2;
+      if (!this.world.grid.isWalkable(this.coverPosition.gx, this.coverPosition.gy, this.entity)) return true;
+      const threat = this.getInvestigationContact(performance.now());
+      if (!threat) return false;
+      return this.getDirectionalCoverValue(
+        this.coverPosition.gx,
+        this.coverPosition.gy,
+        threat.gx,
+        threat.gy
+      ) < 0.2;
     }
     isFiringPosInvalid(targetGx, targetGy) {
       if (!this.firingPosition) return true;
-      const obs = this.world.grid.getObstacleAtCell(this.firingPosition.gx, this.firingPosition.gy);
-      if (!obs || obs.coverValue < 0.25) return true;
-      if (!this.hasLineOfSightTo(targetGx, targetGy)) return true;
+      if (!this.world.grid.isWalkable(this.firingPosition.gx, this.firingPosition.gy, this.entity)) return true;
+      if (this.getAdjacentCoverValue(this.firingPosition.gx, this.firingPosition.gy) < 0.25) return true;
+      if (!this.world.losCache.hasLineOfSight(
+        this.world.grid,
+        this.firingPosition.gx,
+        this.firingPosition.gy,
+        targetGx,
+        targetGy,
+        performance.now()
+      )) return true;
       return false;
     }
     tryShoot(now, situation) {
@@ -4141,7 +4571,7 @@
       acc -= this.bloom;
       return Math.max(0.08, Math.min(0.97, acc));
     }
-    shoot(targetGx, targetGy) {
+    shoot(targetGx, targetGy, options = {}) {
       const weapon = this.getActiveWeapon();
       if (!weapon) return false;
       const now = performance.now();
@@ -4161,7 +4591,6 @@
         now
       );
       if (!visible) return false;
-      this.lastShotTime = now;
       if (this.isPlayer) this.faceTarget(targetGx, targetGy);
       this.updateSpriteRotation();
       const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
@@ -4170,27 +4599,52 @@
       const burst = weapon.burstCount > 1;
       const actualBurst = burst ? weapon.burstCount > 2 ? weapon.burstCount + Math.floor(Math.random() * 3) - 1 : weapon.burstCount : 1;
       if (burst) {
-        this.fireBurst(targetGx, targetGy, weapon, actualBurst);
+        this.fireBurst(targetGx, targetGy, weapon, actualBurst, options);
       } else {
         this.fireSingle(targetGx, targetGy, weapon);
       }
       return true;
     }
-    fireBurst(targetGx, targetGy, weapon, burstCount) {
+    fireBurst(targetGx, targetGy, weapon, burstCount, options = {}) {
       const burstId = Date.now() + "_" + Math.random();
       this.currentBurstId = burstId;
       let fired = 0;
       const self = this;
+      const weaponId = this.currentWeaponId;
+      const finishBurst = () => {
+        self.currentBurstId = null;
+        if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = performance.now();
+      };
       const fireNext = () => {
         if (self.currentBurstId !== burstId) return;
-        if (self.currentAmmo <= 0) return;
-        if (self.hp <= 0) return;
-        self.fireSingle(targetGx, targetGy, weapon);
+        if (!self.isAlive || self.isReloading || self.currentWeaponId !== weaponId) {
+          finishBurst();
+          return;
+        }
+        if (self.currentAmmo <= 0) {
+          finishBurst();
+          self.reload();
+          return;
+        }
+        const now = performance.now();
+        if (typeof options.shouldContinueBurst === "function" && !options.shouldContinueBurst({ targetGx, targetGy, weapon, now, fired })) {
+          finishBurst();
+          return;
+        }
+        if (!self.fireSingle(targetGx, targetGy, weapon)) {
+          finishBurst();
+          return;
+        }
         fired++;
+        if (self.currentAmmo <= 0) {
+          finishBurst();
+          self.reload();
+          return;
+        }
         if (fired < burstCount) {
           self.world.taskQueue.schedule(weapon.burstInterval, fireNext);
-        } else if (self.botBrain) {
-          self.botBrain.lastBurstEndTime = performance.now();
+        } else {
+          finishBurst();
         }
       };
       fireNext();
@@ -4198,10 +4652,12 @@
     fireSingle(targetGx, targetGy, weapon) {
       if (this.currentAmmo <= 0) {
         this.reload();
-        return;
+        return false;
       }
-      performance.now();
+      const now = performance.now();
       const finalAccuracy = this.calculateAccuracy(weapon);
+      this.lastShotTime = now;
+      if (this.botBrain) this.botBrain.lastShotTime = now;
       const startGx = this.gx;
       const startGy = this.gy;
       const targetX = targetGx + 0.5;
@@ -4248,6 +4704,7 @@
       if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
       this.recoil = Math.min(weapon.maxRecoil, this.recoil + weapon.recoilPerShot);
       this.bloom = Math.min(weapon.bloomMax, this.bloom + weapon.bloomPerShot);
+      return true;
     }
     throwGrenade(targetGx, targetGy, itemId) {
       const now = performance.now();
@@ -4341,7 +4798,7 @@
       }
       if (this.hp <= 0) {
         this.hp = 0;
-        this.world.removeEntity(this);
+        this.world.removeEntity(this, { reason: "death", source: source || null, damage, zone: zone || null });
       }
     }
     getArmorForZone(zone) {
@@ -4534,8 +4991,6 @@
       for (const e of this.world.entities.values()) {
         if (e === this.owner) continue;
         if (!e.isAlive) continue;
-        if (e.isPlayer && this.owner === this.world.player) continue;
-        if (!e.isPlayer && this.owner !== this.world.player) continue;
         const dist = Math.max(Math.abs(e.gx - cellX), Math.abs(e.gy - cellY));
         if (dist > SUPPRESSION_NEAR_RADIUS) continue;
         if (dist === 0) continue;
@@ -4590,7 +5045,7 @@
       const finalDamage = calculateImpactDamage(E, penMm, armorMm, zone.multiplier);
       target.applyDamage(finalDamage, this.owner, zone);
       this.world.hitEffect(target, zone);
-      this.world.emitSuppressionNear(target.gx, target.gy, target);
+      this.world.emitSuppressionNear(target.gx, target.gy, target, this.owner);
     }
     detonate(x, y, directTarget = null) {
       if (directTarget) {
@@ -5148,6 +5603,23 @@
         if (oldest && oldest.destroy) oldest.destroy();
       }
     }
+    getRelation(observer, target) {
+      if (!observer || !target || observer === target) return "neutral";
+      if (typeof observer.getRelationTo === "function") {
+        const relation = observer.getRelationTo(target);
+        if (relation === "friendly" || relation === "hostile" || relation === "neutral") return relation;
+      }
+      if (observer.factionId != null && target.factionId != null) {
+        return observer.factionId === target.factionId ? "friendly" : "hostile";
+      }
+      if (observer.teamId != null && target.teamId != null) {
+        return observer.teamId === target.teamId ? "friendly" : "hostile";
+      }
+      if (typeof observer.isPlayer === "boolean" && typeof target.isPlayer === "boolean") {
+        return observer.isPlayer === target.isPlayer ? "friendly" : "hostile";
+      }
+      return "neutral";
+    }
     checkHit(gx, gy, owner) {
       if (owner !== this.player) {
         if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
@@ -5166,9 +5638,9 @@
     hitEffect(target, zone) {
       this.eventBus.emit("fx:hit", { gx: target.gx, gy: target.gy, zone });
     }
-    emitSuppressionNear(gx, gy, target) {
+    emitSuppressionNear(gx, gy, target, source = null) {
       for (const e of this.entities.values()) {
-        if (e === target) continue;
+        if (e === target || e === source) continue;
         if (!e.isAlive) continue;
         const d = Math.max(Math.abs(e.gx - gx), Math.abs(e.gy - gy));
         if (d <= SUPPRESSION_NEAR_RADIUS) {
@@ -5191,11 +5663,8 @@
           const gy = cy + dy;
           const dmg = damageBase * (1 - dist / (radiusCells + 1));
           for (const e of this.entities.values()) {
-            if (e === owner) continue;
             if (!e.isAlive) continue;
             if (e.gx !== gx || e.gy !== gy) continue;
-            if (e.isPlayer && owner === this.player) continue;
-            if (!e.isPlayer && owner !== this.player) continue;
             e.applyDamage(dmg, owner, null);
           }
         }
@@ -5207,17 +5676,28 @@
           const tx = Math.floor(cx + Math.cos(angle) * dist);
           const ty = Math.floor(cy + Math.sin(angle) * dist);
           for (const e of this.entities.values()) {
-            if (e === owner) continue;
             if (!e.isAlive) continue;
             if (Math.abs(e.gx - tx) > 1 || Math.abs(e.gy - ty) > 1) continue;
-            if (e.isPlayer && owner === this.player) continue;
-            if (!e.isPlayer && owner !== this.player) continue;
             e.applyDamage(damageBase * 0.3 * (0.5 + Math.random() * 0.5), owner, null);
           }
         }
       }
     }
-    removeEntity(entity) {
+    removeEntity(entity, deathInfo = null) {
+      if (deathInfo?.reason === "death") {
+        this.eventBus.emit("entity:died", {
+          entity,
+          entityId: entity.id,
+          isPlayer: !!entity.isPlayer,
+          gx: entity.gx,
+          gy: entity.gy,
+          sectorId: this.currentSectorId,
+          source: deathInfo.source || null,
+          damage: deathInfo.damage ?? null,
+          zone: deathInfo.zone || null,
+          time: performance.now()
+        });
+      }
       this.entities.delete(entity.id);
       if (entity.isPlayer) {
         this.onPlayerDeath();
@@ -5383,6 +5863,7 @@
     }
     clearTransientCombatState() {
       this.taskQueue.clear();
+      this.soundManager?.clear();
       for (const projectile of this.projectiles) {
         if (projectile && projectile.destroy) projectile.destroy();
       }

@@ -174,7 +174,7 @@ export class Entity {
     return Math.max(0.08, Math.min(0.97, acc));
   }
 
-  shoot(targetGx, targetGy) {
+  shoot(targetGx, targetGy, options = {}) {
     const weapon = this.getActiveWeapon();
     if (!weapon) return false;
     const now = performance.now();
@@ -188,7 +188,6 @@ export class Entity {
     );
     if (!visible) return false;
 
-    this.lastShotTime = now;
     // Player aiming is controlled directly by the input target. Bots must
     // retain the orientation reached by their gradual aiming process.
     if (this.isPlayer) this.faceTarget(targetGx, targetGy);
@@ -204,37 +203,69 @@ export class Entity {
       : 1;
 
     if (burst) {
-      this.fireBurst(targetGx, targetGy, weapon, actualBurst);
+      this.fireBurst(targetGx, targetGy, weapon, actualBurst, options);
     } else {
       this.fireSingle(targetGx, targetGy, weapon);
     }
     return true;
   }
 
-  fireBurst(targetGx, targetGy, weapon, burstCount) {
+  fireBurst(targetGx, targetGy, weapon, burstCount, options = {}) {
     const burstId = Date.now() + '_' + Math.random();
     this.currentBurstId = burstId;
     let fired = 0;
     const self = this;
+    const weaponId = this.currentWeaponId;
+    const finishBurst = () => {
+      self.currentBurstId = null;
+      if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = performance.now();
+    };
     const fireNext = () => {
       if (self.currentBurstId !== burstId) return;
-      if (self.currentAmmo <= 0) return;
-      if (self.hp <= 0) return;
-      self.fireSingle(targetGx, targetGy, weapon);
+      if (!self.isAlive || self.isReloading || self.currentWeaponId !== weaponId) {
+        finishBurst();
+        return;
+      }
+      if (self.currentAmmo <= 0) {
+        finishBurst();
+        self.reload();
+        return;
+      }
+
+      const now = performance.now();
+      if (typeof options.shouldContinueBurst === 'function' &&
+          !options.shouldContinueBurst({ targetGx, targetGy, weapon, now, fired })) {
+        finishBurst();
+        return;
+      }
+
+      if (!self.fireSingle(targetGx, targetGy, weapon)) {
+        finishBurst();
+        return;
+      }
       fired++;
+      if (self.currentAmmo <= 0) {
+        finishBurst();
+        self.reload();
+        return;
+      }
       if (fired < burstCount) {
         self.world.taskQueue.schedule(weapon.burstInterval, fireNext);
-      } else if (self.botBrain) {
-        self.botBrain.lastBurstEndTime = performance.now();
+      } else {
+        finishBurst();
       }
     };
     fireNext();
   }
 
   fireSingle(targetGx, targetGy, weapon) {
-    if (this.currentAmmo <= 0) { this.reload(); return; }
+    if (this.currentAmmo <= 0) { this.reload(); return false; }
     const now = performance.now();
     const finalAccuracy = this.calculateAccuracy(weapon);
+    // lastShotTime represents an actual projectile, not the start of a burst.
+    // Updating it after accuracy calculation also preserves first-shot accuracy.
+    this.lastShotTime = now;
+    if (this.botBrain) this.botBrain.lastShotTime = now;
 
     const startGx = this.gx;
     const startGy = this.gy;
@@ -288,6 +319,7 @@ export class Entity {
     if (this.currentWeaponId) this.weaponAmmo[this.currentWeaponId] = this.currentAmmo;
     this.recoil = Math.min(weapon.maxRecoil, this.recoil + weapon.recoilPerShot);
     this.bloom = Math.min(weapon.bloomMax, this.bloom + weapon.bloomPerShot);
+    return true;
   }
 
   throwGrenade(targetGx, targetGy, itemId) {
@@ -395,7 +427,7 @@ export class Entity {
     }
     if (this.hp <= 0) {
       this.hp = 0;
-      this.world.removeEntity(this);
+      this.world.removeEntity(this, { reason: 'death', source: source || null, damage, zone: zone || null });
     }
   }
 

@@ -100,18 +100,24 @@ export class BotBrain {
     this.patrolPauseUntil = 0;
 
     this.lastSeenPlayerPos = null;
+    this.lastHeardSound = null;
+    this.lastRadioContact = null;
     this.alertPosition = null;
     this.alertStartTime = 0;
     this.coverPosition = null;
     this.firingPosition = null;
     this.flankPosition = null;
     this.flankTargetAnchor = null;
+    this.flankRetryAfter = 0;
 
     this.searchPhase = null;
     this.searchPhaseStart = 0;
 
     this.interest = 0;
     this.lastInterestDecay = performance.now();
+    this.lastAwarenessDecay = this.lastInterestDecay;
+    this.heardSoundIds = new Set();
+    this.perceptionSnapshot = null;
 
     this.lastThinkTime = 0;
     this.lastMoveTime = 0;
@@ -263,6 +269,16 @@ export class BotBrain {
         ageMs: ageOf(this.lastSeenPlayerPos.time),
         conf: this.lastSeenPlayerPos.conf || 0.9
       } : null,
+      lastHeardSound: this.lastHeardSound ? {
+        ...this.lastHeardSound,
+        ageMs: ageOf(this.lastHeardSound.time),
+        time: undefined
+      } : null,
+      lastRadioContact: this.lastRadioContact ? {
+        ...this.lastRadioContact,
+        ageMs: ageOf(this.lastRadioContact.time),
+        time: undefined
+      } : null,
       alertPosition: this.alertPosition,
       coverPosition: this.coverPosition,
       firingPosition: this.firingPosition,
@@ -303,6 +319,18 @@ export class BotBrain {
       else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : (pos.time || now);
       delete pos.ageMs;
       this.lastSeenPlayerPos = pos;
+    }
+    if (data.lastHeardSound) {
+      const sound = { ...data.lastHeardSound };
+      sound.time = sound.ageMs !== undefined ? restoreAge(sound.ageMs) : restoreLegacyTimestamp(sound.time);
+      delete sound.ageMs;
+      this.lastHeardSound = sound;
+    }
+    if (data.lastRadioContact) {
+      const contact = { ...data.lastRadioContact };
+      contact.time = contact.ageMs !== undefined ? restoreAge(contact.ageMs) : restoreLegacyTimestamp(contact.time);
+      delete contact.ageMs;
+      this.lastRadioContact = contact;
     }
     if (data.alertPosition) this.alertPosition = data.alertPosition;
     if (data.coverPosition) this.coverPosition = data.coverPosition;
@@ -450,14 +478,41 @@ export class BotBrain {
     return { gx: predGx, gy: predGy };
   }
 
+  capturePerception(now) {
+    const player = this.world.player;
+    const playerAlive = !!(player && player.isAlive);
+    const detectionChance = playerAlive ? this.getDetectionChance() : 0;
+    const playerVisible = playerAlive && Math.random() < detectionChance;
+    const sounds = this.hearSounds(now);
+    this.perceptionSnapshot = {
+      time: now,
+      playerAlive,
+      detectionChance,
+      playerVisible,
+      visiblePlayer: playerVisible ? { gx: player.gx, gy: player.gy } : null,
+      sounds,
+      sound: sounds[0] || { heard: false, interestGain: 0, awarenessGain: 0 }
+    };
+    return this.perceptionSnapshot;
+  }
+
+  getPerception(now = performance.now()) {
+    if (!this.perceptionSnapshot || this.perceptionSnapshot.time !== now) {
+      return this.capturePerception(now);
+    }
+    return this.perceptionSnapshot;
+  }
+
   updateAwareness(now) {
     const player = this.world.player;
     let gain = 0;
 
-    const playerVisible = this.canSeePlayer();
+    const perception = this.getPerception(now);
+    const playerVisible = perception.playerVisible;
+    const observedPlayer = perception.visiblePlayer;
 
     if (playerVisible && player && player.isAlive) {
-      const detection = this.getDetectionChance();
+      const detection = perception.detectionChance;
       const baseGain = 4 + detection * 18;
 
       let fovMult = 1.0;
@@ -475,19 +530,23 @@ export class BotBrain {
 
       gain = baseGain * fovMult * moveMult + shotBonus;
 
-      this.lastSeenPlayerPos = { gx: player.gx, gy: player.gy, time: now, conf: 0.9 };
-      this.publishSharedLastKnown({ gx: player.gx, gy: player.gy, time: now, conf: 0.9 });
+      this.lastSeenPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 };
+      this.publishSharedLastKnown({ gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 });
     }
 
-    const sound = this.hearSound();
-    if (sound.heard) {
-      gain += sound.awarenessGain;
-
-      if (!this.lastSeenPlayerPos || sound.conf > (this.lastSeenPlayerPos.conf || 0.9) * 0.9) {
-        this.lastSeenPlayerPos = { gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf };
-        if (sound.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD) {
-          this.publishSharedLastKnown({ gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf });
-        }
+    const sounds = perception.sounds || (perception.sound?.heard ? [perception.sound] : []);
+    if (sounds.length) {
+      // Several events can be heard in one cycle. Aggregate their stimulus, but
+      // keep the strongest/newest sound as a separate investigation clue.
+      const soundGain = sounds.reduce((sum, sound, index) => sum + sound.awarenessGain / (1 + index * 0.65), 0);
+      gain += Math.min(28, soundGain);
+      const newest = sounds.reduce((best, sound) => !best || sound.time > best.time ? sound : best, null);
+      if (newest && (!this.lastHeardSound || newest.time >= this.lastHeardSound.time)) {
+        this.lastHeardSound = {
+          gx: newest.estGx, gy: newest.estGy, time: newest.time,
+          conf: newest.conf, type: newest.type, sourceId: newest.sourceId,
+          intensity: newest.intensity, evidence: 'sound'
+        };
       }
     }
 
@@ -507,12 +566,39 @@ export class BotBrain {
     if (this.state === AI_STATE.COMBAT) decay = AWARENESS_COMBAT_DECAY;
     else if (this.state === AI_STATE.ALERT) decay = AWARENESS_ALERT_DECAY;
 
-    const dt = Math.min(0.5, (now - this.lastInterestDecay) / 1000);
+    const dt = Math.min(0.5, Math.max(0, (now - this.lastAwarenessDecay) / 1000));
+    this.lastAwarenessDecay = now;
     this.awareness = Math.max(0, this.awareness - decay * dt);
   }
 
-  getAwarenessState() {
-    if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (this.hasLineOfSightTo(this.lastSeenPlayerPos?.gx ?? -1, this.lastSeenPlayerPos?.gy ?? -1) || (this.lastSeenPlayerPos && performance.now() - this.lastSeenPlayerPos.time < 3000))) {
+  getInvestigationContact(now = performance.now()) {
+    const candidates = [];
+    if (this.lastSeenPlayerPos) {
+      const age = Math.max(0, now - this.lastSeenPlayerPos.time);
+      if (age <= LOST_TARGET_PATROL_MS) {
+        candidates.push({ ...this.lastSeenPlayerPos, evidence: 'direct', age, score: (this.lastSeenPlayerPos.conf || 0.9) * Math.exp(-age / 5000) });
+      }
+    }
+    if (this.lastRadioContact) {
+      const age = Math.max(0, now - this.lastRadioContact.time);
+      if (age <= 6000) {
+        candidates.push({ ...this.lastRadioContact, age, score: (this.lastRadioContact.conf || 0.65) * Math.exp(-age / 3500) });
+      }
+    }
+    if (this.lastHeardSound) {
+      const age = Math.max(0, now - this.lastHeardSound.time);
+      if (age <= 4000) {
+        candidates.push({ ...this.lastHeardSound, age, score: (this.lastHeardSound.conf || 0.25) * Math.exp(-age / 2200) });
+      }
+    }
+    if (!candidates.length) return null;
+    candidates.sort((a, b) => b.score - a.score || b.time - a.time);
+    return candidates[0];
+  }
+
+  getAwarenessState(now = performance.now()) {
+    const perception = this.getPerception(now);
+    if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (perception.playerVisible || (this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 3000))) {
       return 'combat';
     }
     if (this.awareness >= AWARENESS_ALERT_THRESHOLD) {
@@ -523,11 +609,15 @@ export class BotBrain {
 
   assessSituation(now) {
     const player = this.world.player;
-    const playerAlive = player && player.isAlive;
-    const playerVisible = playerAlive && this.canSeePlayer();
+    const perception = this.getPerception(now);
+    const playerAlive = perception.playerAlive;
+    const playerVisible = perception.playerVisible;
     const lastSeenFresh = this.lastSeenPlayerPos && (now - this.lastSeenPlayerPos.time < 3000);
     const lastSeenAge = this.lastSeenPlayerPos ? now - this.lastSeenPlayerPos.time : Infinity;
-    const distance = playerAlive ? this.entity.getDistanceTo(player.gx, player.gy, 'euclidean') : Infinity;
+    const knownTarget = playerVisible ? { gx: player.gx, gy: player.gy } :
+      (this.lastSeenPlayerPos && lastSeenFresh ? this.lastSeenPlayerPos : null);
+    const distance = knownTarget ? this.entity.getDistanceTo(knownTarget.gx, knownTarget.gy, 'euclidean') : Infinity;
+    const investigationContact = this.getInvestigationContact(now);
     const hpPercent = this.entity.hp / this.entity.maxHp;
     const suppression = this.entity.suppression;
     const weapon = this.entity.getActiveWeapon();
@@ -540,13 +630,16 @@ export class BotBrain {
       lastSeenFresh,
       lastSeenAge,
       distance,
+      investigationContact,
+      investigationFresh: !!investigationContact && investigationContact.age < LOST_TARGET_PATROL_MS,
+      investigationPosition: investigationContact ? { gx: investigationContact.gx, gy: investigationContact.gy } : null,
       hpPercent,
       suppression,
       weapon,
       preferred,
       weaponRange,
       awareness: this.awareness,
-      awarenessState: this.getAwarenessState(),
+      awarenessState: this.getAwarenessState(now),
       role: this.getGroupRole(),
       sharedLastKnown: this.getGroupSharedLastKnown(),
       context: this.readContext()
@@ -577,7 +670,7 @@ export class BotBrain {
       scores[INTENT.FALL_BACK] += 50 + p.caution * 40;
     }
 
-    if (situation.lastSeenAge < LOST_TARGET_SEARCH_MS && !hasLOS) {
+    if ((situation.lastSeenAge < LOST_TARGET_SEARCH_MS || situation.investigationFresh) && !hasLOS) {
       scores[INTENT.SEARCH] += 35 + p.aggression * 15;
       scores[INTENT.HOLD] += 10 * p.discipline;
     }
@@ -800,54 +893,85 @@ export class BotBrain {
     return Math.max(0.8, Math.min(9.0, base * loudnessFactor * typeMult));
   }
 
-  hearSound() {
-    const now = performance.now();
-    const sound = this.world.soundManager.getSoundAt(
-      this.entity.gx, this.entity.gy, now
-    );
+  hearSounds(now = performance.now()) {
+    const soundManager = this.world.soundManager;
+    const sounds = soundManager.getSoundsAt
+      ? soundManager.getSoundsAt(this.entity.gx, this.entity.gy, now, {
+          excludeSource: this.entity,
+          excludeIds: this.heardSoundIds
+        })
+      : [soundManager.getSoundAt(this.entity.gx, this.entity.gy, now, {
+          excludeSource: this.entity,
+          excludeIds: this.heardSoundIds
+        })].filter(Boolean);
 
-    if (!sound || sound.heardLoudness < 0.05) {
-      return { heard: false, interestGain: 0, awarenessGain: 0 };
+    const activeIds = Array.isArray(soundManager.soundEvents)
+      ? new Set(soundManager.soundEvents.map((event) => event.id))
+      : null;
+    if (activeIds) {
+      for (const id of this.heardSoundIds) {
+        if (!activeIds.has(id)) this.heardSoundIds.delete(id);
+      }
     }
 
-    const dx = sound.gx - this.entity.gx;
-    const dy = sound.gy - this.entity.gy;
-    const distance = Math.hypot(dx, dy);
+    const sector = this.world.grid?.sector || null;
+    const heard = [];
+    for (const sound of sounds) {
+      if (!sound || sound.heardLoudness < 0.05) continue;
+      this.heardSoundIds.add(sound.id);
 
-    const err = this.soundErrorRadius(sound.loudness, distance, sound.type);
-    const angle = Math.random() * Math.PI * 2;
-    const r = Math.random() * err;
-    const estGx = Math.round(sound.gx + Math.cos(angle) * r);
-    const estGy = Math.round(sound.gy + Math.sin(angle) * r);
+      const dx = sound.gx - this.entity.gx;
+      const dy = sound.gy - this.entity.gy;
+      const distance = Math.hypot(dx, dy);
+      const err = this.soundErrorRadius(sound.loudness, distance, sound.type);
+      const angle = Math.random() * Math.PI * 2;
+      const radius = Math.random() * err;
+      let estGx = Math.round(sound.gx + Math.cos(angle) * radius);
+      let estGy = Math.round(sound.gy + Math.sin(angle) * radius);
+      if (sector) {
+        estGx = Math.max(0, Math.min(sector.width - 1, estGx));
+        estGy = Math.max(0, Math.min(sector.height - 1, estGy));
+      }
 
-    const attenuation = sound.heardLoudness / Math.max(0.01, sound.loudness);
-    let conf = Math.min(0.95, Math.max(0.05, sound.loudness * (1 - distance / SOUND_MAX_RANGE) * attenuation));
+      const attenuation = sound.heardLoudness / Math.max(0.01, sound.loudness);
+      let conf = Math.min(0.95, Math.max(0.05, sound.loudness * (1 - distance / SOUND_MAX_RANGE) * attenuation));
+      const age = Math.max(0, now - sound.time);
+      conf *= Math.exp(-age / 2500);
+      conf = Math.max(0.01, Math.min(0.95, conf));
 
-    const age = now - (sound.time || now);
-    conf *= Math.exp(-age / 2500);
-    conf = Math.max(0.05, Math.min(0.95, conf));
+      let awarenessGain = 6;
+      if (sound.type === 'explosion') awarenessGain = 18;
+      else if (sound.type === 'gunshot') awarenessGain = 12;
+      else if (sound.type === 'footstep') awarenessGain = 5;
+      awarenessGain *= conf;
 
-    let awarenessGain = 6;
-    if (sound.type === 'explosion') awarenessGain = 18;
-    else if (sound.type === 'gunshot') awarenessGain = 12;
-    else if (sound.type === 'footstep') awarenessGain = 5;
-    awarenessGain *= conf;
+      let interestGain = INTEREST_FACTORS.SOUND_GUNSHOT * sound.heardLoudness;
+      if (sound.type === 'explosion') interestGain = INTEREST_FACTORS.SOUND_EXPLOSION * sound.heardLoudness;
 
-    let interestGain = INTEREST_FACTORS.SOUND_GUNSHOT * sound.heardLoudness;
-    if (sound.type === 'explosion') interestGain = INTEREST_FACTORS.SOUND_EXPLOSION * sound.heardLoudness;
+      heard.push({
+        heard: true,
+        gx: sound.gx,
+        gy: sound.gy,
+        estGx,
+        estGy,
+        conf,
+        id: sound.id,
+        source: sound.source,
+        sourceId: sound.sourceId,
+        time: sound.time,
+        ageMs: age,
+        type: sound.type,
+        intensity: sound.heardLoudness,
+        interestGain,
+        awarenessGain
+      });
+    }
 
-    return {
-      heard: true,
-      gx: sound.gx,
-      gy: sound.gy,
-      estGx,
-      estGy,
-      conf,
-      type: sound.type,
-      intensity: sound.heardLoudness,
-      interestGain,
-      awarenessGain
-    };
+    return heard;
+  }
+
+  hearSound(now = performance.now()) {
+    return this.hearSounds(now)[0] || { heard: false, interestGain: 0, awarenessGain: 0 };
   }
 
   sendRadioMessage(type, data, targetBot = null) {
@@ -883,16 +1007,24 @@ export class BotBrain {
     const now = performance.now();
     switch (msg.type) {
       case RADIO_MSG_TYPE.SPOTTED_PLAYER:
-        if (!this.lastSeenPlayerPos || msg.time > this.lastSeenPlayerPos.time) {
-          this.lastSeenPlayerPos = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.85 };
+        if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+          this.lastRadioContact = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.72, evidence: 'radio_spotted', senderId: msg.sender?.id ?? null };
           this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
           this.awareness = Math.min(AWARENESS_MAX, this.awareness + 8);
           this.forceThink();
         }
         break;
+      case RADIO_MSG_TYPE.HEARD_SHOT:
+        if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+          this.lastRadioContact = { gx: msg.data.gx, gy: msg.data.gy, time: msg.time, conf: 0.42, evidence: 'radio_heard_shot', senderId: msg.sender?.id ?? null };
+          this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 0.5);
+          this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
+          this.forceThink();
+        }
+        break;
       case RADIO_MSG_TYPE.UNDER_FIRE:
-        if (!this.lastSeenPlayerPos || msg.time > this.lastSeenPlayerPos.time - 1000) {
-          this.lastSeenPlayerPos = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.85 };
+        if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+          this.lastRadioContact = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.78, evidence: 'radio_under_fire', senderId: msg.sender?.id ?? null };
           this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
           this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
           this.forceThink();
@@ -940,19 +1072,63 @@ export class BotBrain {
     for (let i = 1; i < cells.length - 1; i++) {
       const cell = cells[i];
       for (const ally of this.world.entities.values()) {
-        if (ally === this.entity || ally.isPlayer) continue;
-        if (!ally.isAlive) continue;
+        if (ally === this.entity || !ally.isAlive) continue;
+        if (this.world.getRelation(this.entity, ally) !== 'friendly') continue;
         if (ally.gx === cell.x && ally.gy === cell.y) return ally;
       }
     }
     return null;
   }
 
+  // Check the full possible shot corridor, including weapon spread and cells
+  // beyond the aim point. Projectiles continue along their direction until
+  // they hit something or exhaust weapon range; the aim cell is not a hard stop.
+  isFriendlyInShotCorridor(tx, ty, weapon = this.entity.getActiveWeapon()) {
+    if (!weapon) return null;
+    const startX = this.entity.gx + 0.5;
+    const startY = this.entity.gy + 0.5;
+    const dx = tx + 0.5 - startX;
+    const dy = ty + 0.5 - startY;
+    const length = Math.hypot(dx, dy);
+    if (length <= 0) return null;
+    const dirX = dx / length;
+    const dirY = dy / length;
+
+    const accuracy = this.entity.calculateAccuracy(weapon);
+    const ammo = AMMUNITION_TYPES[weapon.ammoId];
+    const pellets = ammo?.pellets || 1;
+    const spreadMultiplier = weapon.recoilSpreadMultiplier || 0.5;
+    let halfAngle;
+    if (pellets > 1) {
+      const stateScale = 1 + (1 - accuracy) * 0.5 + this.entity.bloom * 0.25;
+      halfAngle = (weapon.pelletSpread || 0.38) * stateScale * 0.5;
+    } else {
+      const spreadAngle = (1 - accuracy) * 0.35 +
+        this.entity.bloom * spreadMultiplier +
+        this.entity.recoil * 0.08 * spreadMultiplier;
+      halfAngle = spreadAngle * 0.5;
+    }
+    const bodyRadius = Math.SQRT1_2 + 0.08;
+    const maxAlong = weapon.range;
+
+    for (const ally of this.world.entities.values()) {
+      if (ally === this.entity || !ally.isAlive) continue;
+      if (this.world.getRelation(this.entity, ally) !== 'friendly') continue;
+      const relX = ally.gx + 0.5 - startX;
+      const relY = ally.gy + 0.5 - startY;
+      const along = relX * dirX + relY * dirY;
+      if (along <= 0 || along > maxAlong) continue;
+      const perpendicular = Math.abs(relX * dirY - relY * dirX);
+      const corridorRadius = bodyRadius + Math.tan(halfAngle) * along;
+      if (perpendicular <= corridorRadius) return ally;
+    }
+    return null;
+  }
+
   isFriendlyInBlastRadius(tx, ty, radius, excludeTarget = null) {
     for (const ally of this.world.entities.values()) {
-      if (ally === this.entity || ally.isPlayer) continue;
-      if (ally === excludeTarget) continue;
-      if (!ally.isAlive) continue;
+      if (ally === this.entity || ally === excludeTarget || !ally.isAlive) continue;
+      if (this.world.getRelation(this.entity, ally) !== 'friendly') continue;
       const dist = Math.max(Math.abs(ally.gx - tx), Math.abs(ally.gy - ty));
       if (dist <= radius) return ally;
     }
@@ -981,9 +1157,44 @@ export class BotBrain {
     return dist <= radius;
   }
 
+  onEntityDeath(event, relation) {
+    const now = event?.time || performance.now();
+    if (relation === 'friendly') {
+      this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
+      this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
+      this.logEvent('ally_died', {
+        entityId: event.entityId, gx: event.gx, gy: event.gy,
+        groupId: event.groupId, killerId: event.source?.id || null, time: now
+      });
+      if (event.source && this.world.getRelation(this.entity, event.source) === 'hostile') {
+        this.logEvent('hostile_witnessed_ally_death', { fromGx: event.source.gx, fromGy: event.source.gy, time: now });
+      }
+    } else if (relation === 'hostile') {
+      this.logEvent('enemy_died', {
+        entityId: event.entityId, gx: event.gx, gy: event.gy,
+        killerId: event.source?.id || null, time: now
+      });
+      if (event.entity === this.world.player) {
+        this.lastSeenPlayerPos = null;
+        this.awareness = Math.min(this.awareness, AWARENESS_ALERT_THRESHOLD - 1);
+        this.forceThink();
+      }
+    }
+  }
+
   onTakeDamage(damage, source) {
     this.interest = Math.min(100, this.interest + INTEREST_FACTORS.TAKING_DAMAGE);
     this.awareness = Math.min(AWARENESS_MAX, this.awareness + 25);
+    const sourceRelation = source ? this.world.getRelation(this.entity, source) : 'unknown';
+    if (source && sourceRelation !== 'hostile') {
+      this.logEvent(sourceRelation === 'friendly' ? 'friendly_fire_taken' : 'self_or_unclassified_damage_taken', {
+        fromGx: source.gx,
+        fromGy: source.gy,
+        damage,
+        time: performance.now()
+      });
+      return;
+    }
     if (source && source.gx !== undefined) {
       this.lastSeenPlayerPos = { gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 };
       this.publishSharedLastKnown({ gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 });
@@ -1009,27 +1220,29 @@ export class BotBrain {
   }
 
   updateInterest(now) {
-    const playerVisible = this.canSeePlayer();
-    const sound = this.hearSound();
+    const perception = this.getPerception(now);
+    const playerVisible = perception.playerVisible;
+    const observedPlayer = perception.visiblePlayer;
+    const sounds = perception.sounds || (perception.sound?.heard ? [perception.sound] : []);
     let delta = 0;
     let lostSight = false;
 
-    const wasVisible = this.lastSeenPlayerPos && (now - this.lastSeenPlayerPos.time < 2000);
+    const wasVisible = this.wasPlayerVisible;
 
     if (playerVisible) {
       delta += INTEREST_FACTORS.VISUAL_CONTACT * 0.5;
-      this.lastSeenPlayerPos = { gx: this.world.player.gx, gy: this.world.player.gy, time: now, conf: 0.9 };
-      this.publishSharedLastKnown({ gx: this.world.player.gx, gy: this.world.player.gy, time: now, conf: 0.9 });
+      this.lastSeenPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 };
+      this.publishSharedLastKnown({ gx: observedPlayer.gx, gy: observedPlayer.gy, time: now, conf: 0.9 });
       this.lostTargetTime = 0;
       this.searchTargetPos = null;
       if (now - this.lastSentSpottedTime > AI_CONFIG.RADIO_THROTTLE_MS) {
         const lp = this.lastSentPlayerPos;
-        if (!lp || lp.gx !== this.world.player.gx || lp.gy !== this.world.player.gy) {
+        if (!lp || lp.gx !== observedPlayer.gx || lp.gy !== observedPlayer.gy) {
           this.sendRadioMessage(RADIO_MSG_TYPE.SPOTTED_PLAYER, {
-            gx: this.world.player.gx, gy: this.world.player.gy
+            gx: observedPlayer.gx, gy: observedPlayer.gy
           });
           this.lastSentSpottedTime = now;
-          this.lastSentPlayerPos = { gx: this.world.player.gx, gy: this.world.player.gy };
+          this.lastSentPlayerPos = { gx: observedPlayer.gx, gy: observedPlayer.gy };
         }
       }
     } else if (wasVisible && !this.lostTargetTime) {
@@ -1037,12 +1250,17 @@ export class BotBrain {
       this.lostTargetTime = now;
     }
 
-    if (sound.heard) {
-      delta += sound.interestGain * 0.5;
-      if (!this.lastSeenPlayerPos) {
-        this.lastSeenPlayerPos = { gx: sound.estGx, gy: sound.estGy, time: now, conf: sound.conf };
-        if (sound.type === 'gunshot') {
-          this.sendRadioMessage(RADIO_MSG_TYPE.HEARD_SHOT, { gx: sound.estGx, gy: sound.estGy });
+    if (sounds.length) {
+      delta += Math.min(30, sounds.reduce((sum, sound, index) => sum + sound.interestGain * 0.5 / (1 + index * 0.65), 0));
+      const newest = sounds.reduce((best, sound) => !best || sound.time > best.time ? sound : best, null);
+      if (newest && (!this.lastHeardSound || newest.time >= this.lastHeardSound.time)) {
+        this.lastHeardSound = {
+          gx: newest.estGx, gy: newest.estGy, time: newest.time,
+          conf: newest.conf, type: newest.type, sourceId: newest.sourceId,
+          intensity: newest.intensity, evidence: 'sound'
+        };
+        if (newest.type === 'gunshot') {
+          this.sendRadioMessage(RADIO_MSG_TYPE.HEARD_SHOT, { gx: newest.estGx, gy: newest.estGy });
         }
       }
     }
@@ -1187,12 +1405,13 @@ export class BotBrain {
     }
   }
 
-  findSearchPosition() {
-    if (!this.lastSeenPlayerPos) return null;
+  findSearchPosition(basePosition = null) {
+    const base = basePosition || this.getInvestigationContact();
+    if (!base) return null;
     const sector = this.world.grid.sector;
     if (!sector) return null;
-    const baseGx = this.lastSeenPlayerPos.gx;
-    const baseGy = this.lastSeenPlayerPos.gy;
+    const baseGx = base.gx;
+    const baseGy = base.gy;
     for (let attempt = 0; attempt < 8; attempt++) {
       const angle = Math.random() * Math.PI * 2;
       const radius = 1 + Math.floor(Math.random() * LOST_TARGET_SEARCH_RADIUS);
@@ -1211,8 +1430,35 @@ export class BotBrain {
     return false;
   }
 
-  findBestCover() {
-    const player = this.world.player;
+  getDirectionalCoverValue(gx, gy, threatGx, threatGy) {
+    const cells = this.world.grid.getLineCells(gx, gy, threatGx, threatGy);
+    const processed = new Set();
+    let cover = 0;
+    for (let i = 1; i < cells.length - 1; i++) {
+      const obs = this.world.grid.getObstacleAtCell(cells[i].x, cells[i].y);
+      if (!obs || processed.has(obs.id)) continue;
+      processed.add(obs.id);
+      cover = Math.min(1, cover + Math.max(0, obs.coverValue || 0));
+    }
+    return cover;
+  }
+
+  getAdjacentCoverValue(gx, gy) {
+    let cover = 0;
+    for (let dy = -1; dy <= 1; dy++) {
+      for (let dx = -1; dx <= 1; dx++) {
+        if (dx === 0 && dy === 0) continue;
+        const obs = this.world.grid.getObstacleAtCell(gx + dx, gy + dy);
+        if (obs) cover = Math.max(cover, obs.coverValue || 0);
+      }
+    }
+    return cover;
+  }
+
+  findBestCover(threat = null) {
+    threat = threat || this.getInvestigationContact(performance.now());
+    if (!threat) return null;
+
     let best = null;
     let bestScore = -1;
     const R = AI_CONFIG.COVER_SEARCH_RADIUS;
@@ -1224,19 +1470,22 @@ export class BotBrain {
         const gx = this.entity.gx + dx;
         const gy = this.entity.gy + dy;
         if (!this.world.grid.isWalkable(gx, gy, this.entity)) continue;
-        const obs = this.world.grid.getObstacleAtCell(gx, gy);
-        const cover = obs ? obs.coverValue : 0;
+
+        // Cover is the obstacle between a walkable position and the threat,
+        // not an obstacle cell that the NPC cannot physically occupy.
+        const cover = this.getDirectionalCoverValue(gx, gy, threat.gx, threat.gy);
         if (cover < 0.2) continue;
         if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
         if (this.isBadCover(gx, gy)) continue;
+
         const pathLen = this.findPathLength(gx, gy);
-        if (pathLen === -1) continue;
+        if (pathLen < 0) continue;
 
+        const lineBlocked = !this.world.losCache.hasLineOfSight(
+          this.world.grid, gx, gy, threat.gx, threat.gy, now
+        );
         let score = cover / (pathLen + 1);
-
-        if (player && player.isAlive && !this.hasLineOfSightTo(gx, gy)) {
-          score *= 1.5;
-        }
+        if (lineBlocked) score *= 1.5;
 
         if (score > bestScore) {
           bestScore = score;
@@ -1245,9 +1494,7 @@ export class BotBrain {
       }
     }
 
-    if (best && gm) {
-      gm.reserve(best, this.entity.id, now);
-    }
+    if (best && gm) gm.reserve(best, this.entity.id, now);
     return best;
   }
 
@@ -1323,8 +1570,7 @@ export class BotBrain {
         const gx = this.entity.gx + dx;
         const gy = this.entity.gy + dy;
         if (!this.world.grid.isWalkable(gx, gy, this.entity)) continue;
-        const obs = this.world.grid.getObstacleAtCell(gx, gy);
-        const cover = obs ? obs.coverValue : 0;
+        const cover = this.getAdjacentCoverValue(gx, gy);
         if (cover < 0.25) continue;
         if (gm && gm.isReserved({ gx, gy }, this.entity.id, now)) continue;
         if (this.isBadCover(gx, gy)) continue;
@@ -1332,14 +1578,14 @@ export class BotBrain {
         const hasLOS = this.world.losCache.hasLineOfSight(
           this.world.grid, gx, gy, targetGx, targetGy, now
         );
+        if (!hasLOS) continue;
         const dist = Math.max(Math.abs(gx - targetGx), Math.abs(gy - targetGy));
         const distScore = Math.max(0, 1 - Math.abs(dist - preferred) / Math.max(1, preferred));
 
         const pathLen = this.findPathLength(gx, gy);
-        if (pathLen === -1) continue;
+        if (pathLen < 0) continue;
 
-        let score = (hasLOS ? 1.2 : 0.4) * cover * distScore / (pathLen + 1);
-
+        let score = cover * distScore / (pathLen + 1);
         if (avoid && Math.abs(gx - avoid.fromGx) <= 2 && Math.abs(gy - avoid.fromGy) <= 2) {
           score *= 0.5;
         }
@@ -1351,9 +1597,7 @@ export class BotBrain {
       }
     }
 
-    if (best && gm) {
-      gm.reserve(best, this.entity.id, now);
-    }
+    if (best && gm) gm.reserve(best, this.entity.id, now);
     return best;
   }
 
@@ -1447,9 +1691,9 @@ export class BotBrain {
 
     const distance = this.entity.getDistanceTo(player.gx, player.gy, 'euclidean');
     if (distance > weapon.range) return;
-    if (this.getDetectionChance() < SHOOTING_THRESHOLD) return;
+    if (this.getPerception(now).detectionChance < SHOOTING_THRESHOLD) return;
 
-    const friendly = this.isFriendlyInLine(player.gx, player.gy);
+    const friendly = this.isFriendlyInShotCorridor(player.gx, player.gy, weapon);
     if (friendly) {
       this.requestAllyToMove(friendly);
       this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
@@ -1478,18 +1722,54 @@ export class BotBrain {
       }
     }
 
-    const gm = this.getGroupManager();
-    if (gm && !gm.canShoot(this.entity, player.gx, player.gy, now)) {
-      return;
-    }
-
     const lead = this.getLeadTarget(player);
     const targetGx = lead ? lead.gx : player.gx;
     const targetGy = lead ? lead.gy : player.gy;
 
-    if (!this.entity.shoot(targetGx, targetGy)) return;
+    // The lead point can differ from the observed player cell. Check both
+    // trajectories before firing so an ally is not ignored on the actual shot line.
+    const friendlyOnLead = this.isFriendlyInShotCorridor(targetGx, targetGy, weapon);
+    if (friendlyOnLead) {
+      this.requestAllyToMove(friendlyOnLead);
+      this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
+      return;
+    }
+
+    const gm = this.getGroupManager();
+    if (gm && !gm.canShoot(this.entity, targetGx, targetGy, now)) return;
+
+    const originGx = this.entity.gx;
+    const originGy = this.entity.gy;
+    const weaponId = this.entity.currentWeaponId;
+    const shouldContinueBurst = ({ targetGx: tx, targetGy: ty, now: shotTime }) =>
+      this.canContinueBurst(tx, ty, weaponId, originGx, originGy, shotTime);
+
+    if (!this.entity.shoot(targetGx, targetGy, { shouldContinueBurst })) return;
     this.lastShotTime = now;
     this.logEvent('shot_fired', { fromGx: this.entity.gx, fromGy: this.entity.gy, tx: targetGx, ty: targetGy });
+  }
+
+  canContinueBurst(targetGx, targetGy, weaponId, originGx, originGy, now) {
+    const entity = this.entity;
+    if (!entity.isAlive || entity.isReloading || entity.currentWeaponId !== weaponId) return false;
+    if (entity.gx !== originGx || entity.gy !== originGy) return false;
+    if (now < this.holdFireUntil) return false;
+    const weapon = entity.getActiveWeapon();
+    if (!weapon || entity.getDistanceTo(targetGx, targetGy, 'euclidean') > weapon.range) return false;
+    if (!this.world.losCache.hasLineOfSight(
+      this.world.grid, entity.gx, entity.gy, targetGx, targetGy, now
+    )) return false;
+
+    const friendly = this.isFriendlyInShotCorridor(targetGx, targetGy, weapon);
+    if (friendly) {
+      this.requestAllyToMove(friendly);
+      this.holdFireUntil = now + AI_CONFIG.INTENT_HOLD_FIRE_AFTER_ALLY_MS;
+      return false;
+    }
+
+    const groupManager = this.getGroupManager();
+    if (groupManager && !groupManager.canShoot(entity, targetGx, targetGy, now)) return false;
+    return true;
   }
 
   trySuppressiveFire(now) {
@@ -1504,9 +1784,6 @@ export class BotBrain {
     if (this.entity.suppression > 0.5) return false;
     if (this.entity.isReloading) return false;
     if (now - this.lastShotTime < weapon.fireRate) return false;
-
-    const friendly = this.isFriendlyInLine(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
-    if (friendly) return false;
 
     const targetGx = this.lastSeenPlayerPos.gx;
     const targetGy = this.lastSeenPlayerPos.gy;
@@ -1531,7 +1808,16 @@ export class BotBrain {
 
     const offsetX = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
     const offsetY = Math.round((Math.random() - 0.5) * SUPPRESSIVE_FIRE_SPREAD * 4);
-    if (!this.entity.shoot(targetGx + offsetX, targetGy + offsetY)) return false;
+    const shotGx = targetGx + offsetX;
+    const shotGy = targetGy + offsetY;
+    if (this.isFriendlyInShotCorridor(shotGx, shotGy, weapon)) return false;
+
+    const originGx = this.entity.gx;
+    const originGy = this.entity.gy;
+    const weaponId = this.entity.currentWeaponId;
+    const shouldContinueBurst = ({ targetGx: tx, targetGy: ty, now: shotTime }) =>
+      this.canContinueBurst(tx, ty, weaponId, originGx, originGy, shotTime);
+    if (!this.entity.shoot(shotGx, shotGy, { shouldContinueBurst })) return false;
 
     this.lastSuppressiveFireTime = now;
     this.lastShotTime = now;
@@ -1563,6 +1849,7 @@ export class BotBrain {
     if (now - this.lastThinkTime < this.getThinkInterval()) return;
     this.lastThinkTime = now;
 
+    this.capturePerception(now);
     this.updateInterest(now);
     this.updateAwareness(now);
 
@@ -1646,11 +1933,72 @@ export class BotBrain {
       const d = this.entity.getDistanceTo(this.coverPosition.gx, this.coverPosition.gy, 'chebyshev');
       if (d > 1) {
         this.moveToward(this.coverPosition.gx, this.coverPosition.gy);
-        return;
+      } else if (situation.playerVisible && situation.playerAlive) {
+        this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
+        this.entity.updateSpriteRotation();
+        this.tryShoot(now, situation);
+      } else if (situation.lastSeenFresh) {
+        this.trySuppressiveFire(now);
       }
+      return;
     }
-    if (situation.playerAlive) {
-      this.moveAwayFrom(this.world.player.gx, this.world.player.gy);
+    const knownThreat = this.getInvestigationContact(now);
+    if (knownThreat) this.moveAwayFrom(knownThreat.gx, knownThreat.gy);
+  }
+
+  executeFlankTask(now, situation) {
+    const player = this.world.player;
+    if (!player || !player.isAlive) {
+      if (this.lastSeenPlayerPos && situation.lastSeenFresh) this.trySuppressiveFire(now);
+      return;
+    }
+
+    const targetAnchor = { gx: player.gx, gy: player.gy };
+    const anchorChanged = !this.flankTargetAnchor ||
+      Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
+    const positionInvalid = this.flankPosition && !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy);
+    const retryDue = !this.flankPosition && now >= (this.flankRetryAfter || 0);
+    if (anchorChanged || positionInvalid || retryDue) {
+      this.flankPosition = this.findFlankPosition(player.gx, player.gy);
+      this.flankTargetAnchor = targetAnchor;
+      this.flankRetryAfter = this.flankPosition ? 0 : now + 2000;
+    }
+
+    if (!this.flankPosition) {
+      this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
+      if (situation.playerVisible) {
+        this.entity.smoothFaceTarget(player.gx, player.gy, now);
+        this.entity.updateSpriteRotation();
+        this.tryShoot(now, situation);
+      } else if (situation.lastSeenFresh) {
+        this.trySuppressiveFire(now);
+      }
+      this.logEvent('flank_position_failed', { targetGx: player.gx, targetGy: player.gy });
+      return;
+    }
+
+    const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, 'chebyshev');
+    if (flankDistance > 1) {
+      this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+      this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+      return;
+    }
+
+    // Arrival completes the movement stage, not the flank task. Hold the
+    // position and engage from it until the target relocates or the position fails.
+    this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, this.flankPosition);
+    if (situation.playerVisible) {
+      this.entity.smoothFaceTarget(player.gx, player.gy, now);
+      this.entity.updateSpriteRotation();
+      this.tryShoot(now, situation);
+      if (this.tryThrowGrenade(now)) return;
+    } else if (situation.lastSeenFresh) {
+      const last = this.lastSeenPlayerPos;
+      if (last) {
+        this.entity.faceTarget(last.gx, last.gy);
+        this.entity.updateSpriteRotation();
+      }
+      this.trySuppressiveFire(now);
     }
   }
 
@@ -1662,31 +2010,19 @@ export class BotBrain {
     }
 
     const player = this.world.player;
+    if (!situation.playerVisible) {
+      if (situation.investigationFresh) this.executeSearch(now, situation);
+      else this.executePatrol(now, situation);
+      return;
+    }
 
     if (situation.role === GROUP_ROLE.FLANK) {
-      const targetAnchor = { gx: player.gx, gy: player.gy };
-      const anchorChanged = !this.flankTargetAnchor ||
-        Math.max(Math.abs(targetAnchor.gx - this.flankTargetAnchor.gx), Math.abs(targetAnchor.gy - this.flankTargetAnchor.gy)) >= 3;
-      if (anchorChanged || !this.flankPosition || !this.canMoveTo(this.flankPosition.gx, this.flankPosition.gy)) {
-        this.flankPosition = this.findFlankPosition(player.gx, player.gy);
-        this.flankTargetAnchor = targetAnchor;
-      }
-      if (this.flankPosition) {
-        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
-        const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, 'chebyshev');
-        if (flankDistance > 1) {
-          this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
-          return;
-        }
-      } else {
-        // Do not silently turn a failed flank into a direct charge. Fall back to
-        // ordinary firing-position selection and let the group know the flank failed.
-        this.logEvent('flank_position_failed', { targetGx: player.gx, targetGy: player.gy });
-      }
-    } else {
-      this.flankPosition = null;
-      this.flankTargetAnchor = null;
+      this.executeFlankTask(now, situation);
+      return;
     }
+    this.flankPosition = null;
+    this.flankTargetAnchor = null;
+    this.flankRetryAfter = 0;
 
     if (this.tryThrowGrenade(now)) return;
 
@@ -1720,6 +2056,12 @@ export class BotBrain {
     const role = situation.role;
     const ctx = situation.context;
 
+    if (role === GROUP_ROLE.FLANK && situation.playerAlive && this.currentIntent !== INTENT.FALL_BACK) {
+      if (situation.playerVisible) this.executeFlankTask(now, situation);
+      else if (situation.investigationFresh) this.executeSearch(now, situation);
+      return;
+    }
+
     if (role === GROUP_ROLE.SUPPRESS) {
       this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy });
     } else if (role === GROUP_ROLE.ANCHOR) {
@@ -1752,7 +2094,8 @@ export class BotBrain {
 
   executeSearch(now, situation) {
     this.tryUseMedkit(now);
-    if (!this.lastSeenPlayerPos) {
+    const investigation = situation.investigationPosition || (this.lastSeenPlayerPos ? { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null);
+    if (!investigation) {
       this.executePatrol(now, situation);
       return;
     }
@@ -1766,7 +2109,7 @@ export class BotBrain {
 
     if (this.searchPhase === 'listen') {
       const listenDur = AI_CONFIG.LISTEN_DURATION_MIN_MS + Math.random() * (AI_CONFIG.LISTEN_DURATION_MAX_MS - AI_CONFIG.LISTEN_DURATION_MIN_MS);
-      this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+      this.entity.faceTarget(investigation.gx, investigation.gy);
       this.entity.updateSpriteRotation();
       if (phaseElapsed >= listenDur) {
         this.searchPhase = 'investigate';
@@ -1778,12 +2121,12 @@ export class BotBrain {
       return;
     }
 
-    const d = this.entity.getDistanceTo(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy, 'chebyshev');
+    const d = this.entity.getDistanceTo(investigation.gx, investigation.gy, 'chebyshev');
     if (d > 1.5) {
-      this.moveToward(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+      this.moveToward(investigation.gx, investigation.gy);
     } else {
       if (!this.searchTargetPos) {
-        this.searchTargetPos = this.findSearchPosition();
+        this.searchTargetPos = this.findSearchPosition(investigation);
       }
       if (this.searchTargetPos) {
         const sd = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, 'chebyshev');
@@ -1845,15 +2188,22 @@ export class BotBrain {
 
   isCoverInvalid() {
     if (!this.coverPosition) return true;
-    const obs = this.world.grid.getObstacleAtCell(this.coverPosition.gx, this.coverPosition.gy);
-    return !obs || obs.coverValue < 0.2;
+    if (!this.world.grid.isWalkable(this.coverPosition.gx, this.coverPosition.gy, this.entity)) return true;
+    const threat = this.getInvestigationContact(performance.now());
+    // Losing contact does not make an otherwise valid physical cover disappear.
+    if (!threat) return false;
+    return this.getDirectionalCoverValue(
+      this.coverPosition.gx, this.coverPosition.gy, threat.gx, threat.gy
+    ) < 0.2;
   }
 
   isFiringPosInvalid(targetGx, targetGy) {
     if (!this.firingPosition) return true;
-    const obs = this.world.grid.getObstacleAtCell(this.firingPosition.gx, this.firingPosition.gy);
-    if (!obs || obs.coverValue < 0.25) return true;
-    if (!this.hasLineOfSightTo(targetGx, targetGy)) return true;
+    if (!this.world.grid.isWalkable(this.firingPosition.gx, this.firingPosition.gy, this.entity)) return true;
+    if (this.getAdjacentCoverValue(this.firingPosition.gx, this.firingPosition.gy) < 0.25) return true;
+    if (!this.world.losCache.hasLineOfSight(
+      this.world.grid, this.firingPosition.gx, this.firingPosition.gy, targetGx, targetGy, performance.now()
+    )) return true;
     return false;
   }
 

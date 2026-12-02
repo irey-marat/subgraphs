@@ -378,6 +378,28 @@ export class World {
     }
   }
 
+  getRelation(observer, target) {
+    if (!observer || !target || observer === target) return 'neutral';
+
+    if (typeof observer.getRelationTo === 'function') {
+      const relation = observer.getRelationTo(target);
+      if (relation === 'friendly' || relation === 'hostile' || relation === 'neutral') return relation;
+    }
+
+    if (observer.factionId != null && target.factionId != null) {
+      return observer.factionId === target.factionId ? 'friendly' : 'hostile';
+    }
+    if (observer.teamId != null && target.teamId != null) {
+      return observer.teamId === target.teamId ? 'friendly' : 'hostile';
+    }
+
+    // Compatibility fallback for the current two-side game model.
+    if (typeof observer.isPlayer === 'boolean' && typeof target.isPlayer === 'boolean') {
+      return observer.isPlayer === target.isPlayer ? 'friendly' : 'hostile';
+    }
+    return 'neutral';
+  }
+
   checkHit(gx, gy, owner) {
     if (owner !== this.player) {
       if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
@@ -400,9 +422,9 @@ export class World {
     this.eventBus.emit('fx:hit', { gx: target.gx, gy: target.gy, zone });
   }
 
-  emitSuppressionNear(gx, gy, target) {
+  emitSuppressionNear(gx, gy, target, source = null) {
     for (const e of this.entities.values()) {
-      if (e === target) continue;
+      if (e === target || e === source) continue;
       if (!e.isAlive) continue;
       const d = Math.max(Math.abs(e.gx - gx), Math.abs(e.gy - gy));
       if (d <= SUPPRESSION_NEAR_RADIUS) {
@@ -428,11 +450,9 @@ export class World {
         const gy = cy + dy;
         const dmg = damageBase * (1 - dist / (radiusCells + 1));
         for (const e of this.entities.values()) {
-          if (e === owner) continue;
           if (!e.isAlive) continue;
           if (e.gx !== gx || e.gy !== gy) continue;
-          if (e.isPlayer && owner === this.player) continue;
-          if (!e.isPlayer && owner !== this.player) continue;
+          // Blast damage is physical: allies and the source are not immune.
           e.applyDamage(dmg, owner, null);
         }
       }
@@ -445,18 +465,24 @@ export class World {
         const tx = Math.floor(cx + Math.cos(angle) * dist);
         const ty = Math.floor(cy + Math.sin(angle) * dist);
         for (const e of this.entities.values()) {
-          if (e === owner) continue;
           if (!e.isAlive) continue;
           if (Math.abs(e.gx - tx) > 1 || Math.abs(e.gy - ty) > 1) continue;
-          if (e.isPlayer && owner === this.player) continue;
-          if (!e.isPlayer && owner !== this.player) continue;
+          // Shrapnel follows the same physical collision rules as the blast.
           e.applyDamage(damageBase * 0.3 * (0.5 + Math.random() * 0.5), owner, null);
         }
       }
     }
   }
 
-  removeEntity(entity) {
+  removeEntity(entity, deathInfo = null) {
+    if (deathInfo?.reason === 'death') {
+      this.eventBus.emit('entity:died', {
+        entity, entityId: entity.id, isPlayer: !!entity.isPlayer,
+        gx: entity.gx, gy: entity.gy, sectorId: this.currentSectorId,
+        source: deathInfo.source || null, damage: deathInfo.damage ?? null,
+        zone: deathInfo.zone || null, time: performance.now()
+      });
+    }
     this.entities.delete(entity.id);
     if (entity.isPlayer) {
       this.onPlayerDeath();
@@ -633,6 +659,7 @@ export class World {
 
   clearTransientCombatState() {
     this.taskQueue.clear();
+    this.soundManager?.clear();
     for (const projectile of this.projectiles) {
       if (projectile && projectile.destroy) projectile.destroy();
     }

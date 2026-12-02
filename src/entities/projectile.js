@@ -196,8 +196,6 @@ export class Projectile {
     for (const e of this.world.entities.values()) {
       if (e === this.owner) continue;
       if (!e.isAlive) continue;
-      if (e.isPlayer && this.owner === this.world.player) continue;
-      if (!e.isPlayer && this.owner !== this.world.player) continue;
 
       const dist = Math.max(Math.abs(e.gx - cellX), Math.abs(e.gy - cellY));
       if (dist > SUPPRESSION_NEAR_RADIUS) continue;
@@ -262,7 +260,7 @@ export class Projectile {
 
     target.applyDamage(finalDamage, this.owner, zone);
     this.world.hitEffect(target, zone);
-    this.world.emitSuppressionNear(target.gx, target.gy, target);
+    this.world.emitSuppressionNear(target.gx, target.gy, target, this.owner);
   }
 
   detonate(x, y, directTarget = null) {

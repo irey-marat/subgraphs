@@ -1,7 +1,7 @@
 // src/ai/group-manager.js
 
 import {
-  GROUP_ROLE, GROUP_CONFIG, GROUP_ACTION_TYPE
+  GROUP_ROLE, GROUP_CONFIG, GROUP_ACTION_TYPE, AI_CONFIG
 } from '../core/constants.js';
 
 export class GroupManager {
@@ -11,6 +11,7 @@ export class GroupManager {
     this.botToGroup = new Map();
     this.nextGroupId = 1;
     this.lastUpdate = 0;
+    this.unsubscribeDeath = this.world.eventBus?.on('entity:died', (event) => this.handleEntityDeath(event)) || null;
   }
 
   updateGroups(now) {
@@ -30,29 +31,24 @@ export class GroupManager {
     const newBotToGroup = new Map();
     const nextMemberships = [];
 
-    // Build proximity clusters as connected components. A bot can connect two
-    // nearby subgroups, so membership must be transitive (A-B and B-C means
-    // A, B and C belong to the same group even if A-C exceeds GROUP_RANGE).
-    // Sorting makes cluster discovery independent of entity insertion order.
+    // Connected components: A-B and B-C links keep A/B/C in one squad even
+    // when A and C are farther apart than GROUP_RANGE.
     bots.sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const byId = new Map(bots.map((bot) => [bot.id, bot]));
     for (const seed of bots) {
       if (assigned.has(seed.id)) continue;
-      const members = new Set();
-      const queue = [seed];
+      const members = new Set([seed.id]);
+      const queue = [seed.id];
       assigned.add(seed.id);
-
-      for (let cursor = 0; cursor < queue.length; cursor++) {
-        const current = queue[cursor];
-        members.add(current.id);
-        for (const candidate of bots) {
-          if (assigned.has(candidate.id)) continue;
-          const d = Math.max(
-            Math.abs(candidate.gx - current.gx),
-            Math.abs(candidate.gy - current.gy)
-          );
+      while (queue.length) {
+        const current = byId.get(queue.shift());
+        for (const other of bots) {
+          if (assigned.has(other.id)) continue;
+          const d = Math.max(Math.abs(other.gx - current.gx), Math.abs(other.gy - current.gy));
           if (d <= GROUP_CONFIG.GROUP_RANGE) {
-            assigned.add(candidate.id);
-            queue.push(candidate);
+            assigned.add(other.id);
+            members.add(other.id);
+            queue.push(other.id);
           }
         }
       }
@@ -109,10 +105,72 @@ export class GroupManager {
     for (const group of this.groups.values()) {
       this.cleanupReservations(group, now);
       this.cleanupActionLog(group, now);
-      if (group.roles.size === 0 || now - group.lastRoleAssign > GROUP_CONFIG.ROLE_REASSIGN_INTERVAL_MS) {
-        this.assignRoles(group, now);
-        group.lastRoleAssign = now;
+      // Role assignment is incremental. Routine refreshes must not reshuffle
+      // living members and interrupt tasks they are already carrying out.
+      this.assignRoles(group, now);
+      group.lastRoleAssign = now;
+    }
+  }
+
+  canWitnessDeath(observer, deceased, now) {
+    if (!observer || !deceased || observer === deceased || !observer.isAlive || !observer.botBrain) return false;
+    const dx = deceased.gx - observer.gx;
+    const dy = deceased.gy - observer.gy;
+    const distance = Math.hypot(dx, dy);
+    if (distance > AI_CONFIG.VISION_RANGE) return false;
+    if (!this.world.losCache.hasLineOfSight(
+      this.world.grid, observer.gx, observer.gy, deceased.gx, deceased.gy, now
+    )) return false;
+    const targetAngle = Math.atan2(dy, dx);
+    let angleDiff = Math.abs(targetAngle - observer.facingAngle);
+    angleDiff = Math.min(angleDiff, Math.PI * 2 - angleDiff);
+    return angleDiff <= AI_CONFIG.PERIPHERAL_FOV / 2;
+  }
+
+  handleEntityDeath(event) {
+    if (!event?.entity) return;
+    const deceased = event.entity;
+    const now = event.time || performance.now();
+    const oldGroup = this.getGroupForBot(deceased);
+    const oldGroupId = oldGroup?.id || null;
+
+    if (oldGroup) {
+      oldGroup.members.delete(deceased.id);
+      oldGroup.roles.delete(deceased.id);
+      for (const [key, reservation] of oldGroup.reservations) {
+        if (reservation.botId === deceased.id) oldGroup.reservations.delete(key);
       }
+      oldGroup.actionLog.push({
+        botId: deceased.id,
+        type: 'member_died',
+        data: { gx: event.gx, gy: event.gy, sourceId: event.source?.id || null },
+        time: now
+      });
+      if (oldGroup.members.size === 0) this.groups.delete(oldGroup.id);
+      else this.assignRoles(oldGroup, now);
+    }
+    this.botToGroup.delete(deceased.id);
+
+    // Only direct witnesses learn about a death. No global broadcast.
+    for (const observer of this.world.entities.values()) {
+      if (!this.canWitnessDeath(observer, deceased, now)) continue;
+      const relation = this.world.getRelation(observer, deceased);
+      if (relation === 'neutral') continue;
+
+      let observedSource = null;
+      if (event.source && event.source !== observer && event.source.isAlive) {
+        const sx = event.source.gx - observer.gx;
+        const sy = event.source.gy - observer.gy;
+        if (Math.hypot(sx, sy) <= AI_CONFIG.VISION_RANGE && this.world.losCache.hasLineOfSight(
+          this.world.grid, observer.gx, observer.gy, event.source.gx, event.source.gy, now
+        )) {
+          const sourceAngle = Math.atan2(sy, sx);
+          let sourceAngleDiff = Math.abs(sourceAngle - observer.facingAngle);
+          sourceAngleDiff = Math.min(sourceAngleDiff, Math.PI * 2 - sourceAngleDiff);
+          if (sourceAngleDiff <= AI_CONFIG.PERIPHERAL_FOV / 2) observedSource = event.source;
+        }
+      }
+      observer.botBrain.onEntityDeath?.({ ...event, source: observedSource, groupId: oldGroupId }, relation);
     }
   }
 
@@ -145,7 +203,10 @@ export class GroupManager {
     const bots = [];
     for (const memberId of group.members) {
       const bot = this.world.entities.get(memberId);
-      if (!bot || !bot.isAlive || !bot.botBrain) continue;
+      if (!bot || !bot.isAlive || !bot.botBrain) {
+        group.roles.delete(memberId);
+        continue;
+      }
       bots.push(bot);
     }
 
@@ -154,79 +215,58 @@ export class GroupManager {
       return;
     }
 
-    const sharedLK = group.sharedLastKnown;
-
-    const sorted = bots.slice().sort((a, b) => {
-      const aDist = sharedLK
-        ? Math.max(Math.abs(a.gx - sharedLK.gx), Math.abs(a.gy - sharedLK.gy))
-        : 0;
-      const bDist = sharedLK
-        ? Math.max(Math.abs(b.gx - sharedLK.gx), Math.abs(b.gy - sharedLK.gy))
-        : 0;
-      return aDist - bDist;
-    });
-
-    const scored = sorted.map((bot) => {
-      const p = bot.botBrain.personality;
+    // Keep valid assignments. Only new members or members whose role vanished
+    // are candidates; periodic membership refreshes no longer reset the squad.
+    const aliveIds = new Set(bots.map((bot) => bot.id));
+    for (const id of group.roles.keys()) if (!aliveIds.has(id)) group.roles.delete(id);
+    const assigned = new Set([...group.roles.keys()]);
+    const scored = bots.map((bot) => {
+      const p = bot.botBrain.personality || {};
       const weapon = bot.getActiveWeapon();
       const weaponId = weapon ? weapon.id : '';
       const inCover = !!bot.botBrain.coverPosition;
-
-      const suppressScore =
-        (p.aggression * 1.0) +
-        (weaponId === 'pkm' ? 1.5 : 0) +
-        (weaponId === 'ak47' ? 0.8 : 0) +
-        (weaponId === 'ppsh41' ? 0.5 : 0) +
-        (inCover ? 0.5 : 0);
-      const flankScore =
-        (p.aggression * 0.8) +
-        (weaponId === 'saiga12' ? 1.2 : 0) +
-        (weaponId === 'ppsh41' ? 0.8 : 0) +
-        (p.caution < 0.4 ? 0.5 : 0);
-      const anchorScore =
-        (p.discipline * 1.2) +
-        (weaponId === 'svd' ? 1.2 : 0) +
-        (inCover ? 1.0 : 0);
-      return { bot, suppressScore, flankScore, anchorScore };
+      return {
+        bot,
+        suppressScore: (p.aggression || 0) + (weaponId === 'pkm' ? 1.5 : 0) +
+          (weaponId === 'ak47' ? 0.8 : 0) + (weaponId === 'ppsh41' ? 0.5 : 0) + (inCover ? 0.5 : 0),
+        flankScore: (p.aggression || 0) * 0.8 + (weaponId === 'saiga12' ? 1.2 : 0) +
+          (weaponId === 'ppsh41' ? 0.8 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
+        anchorScore: (p.discipline || 0) * 1.2 + (weaponId === 'svd' ? 1.2 : 0) + (inCover ? 1 : 0)
+      };
     });
-
-    // Roles must form a useful team composition, not merely reflect each
-    // member's independent highest score. Otherwise a three-bot squad can
-    // become three suppressors and nobody actually performs the flank.
-    const assigned = new Set();
-    const assignBest = (scoreKey, role, candidates = scored) => {
-      const candidate = candidates
-        .filter((entry) => !assigned.has(entry.bot.id))
+    const counts = () => {
+      const result = { [GROUP_ROLE.ANCHOR]: 0, [GROUP_ROLE.FLANK]: 0, [GROUP_ROLE.SUPPRESS]: 0 };
+      for (const role of group.roles.values()) if (result[role] !== undefined) result[role]++;
+      return result;
+    };
+    const assignBest = (scoreKey, role) => {
+      const candidate = scored.filter((entry) => !assigned.has(entry.bot.id))
         .sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
-      if (!candidate) return null;
+      if (!candidate) return false;
       group.roles.set(candidate.bot.id, role);
       assigned.add(candidate.bot.id);
-      return candidate;
+      return true;
     };
 
-    group.roles.clear();
-    // Reserve the best anchor first so the squad always retains a stable
-    // reference member instead of assigning the last leftover bot arbitrarily.
-    assignBest('anchorScore', GROUP_ROLE.ANCHOR);
-    if (scored.length >= 3) assignBest('flankScore', GROUP_ROLE.FLANK);
-
-    // A two-person group gets at most one suppressor; larger groups can field
-    // more, but never consume the entire squad.
-    const suppressorLimit = Math.min(
-      GROUP_CONFIG.MAX_SUPPRESSORS,
-      Math.max(0, scored.length - assigned.size)
-    );
-    for (let i = 0; i < suppressorLimit; i++) {
-      assignBest('suppressScore', GROUP_ROLE.SUPPRESS);
+    let roleCounts = counts();
+    if (roleCounts[GROUP_ROLE.ANCHOR] === 0) assignBest('anchorScore', GROUP_ROLE.ANCHOR);
+    roleCounts = counts();
+    if (bots.length >= 3 && roleCounts[GROUP_ROLE.FLANK] < GROUP_CONFIG.MAX_FLANKERS) {
+      assignBest('flankScore', GROUP_ROLE.FLANK);
     }
-
+    roleCounts = counts();
+    const remaining = bots.length - assigned.size;
+    const suppressorsToAdd = Math.min(
+      Math.max(0, GROUP_CONFIG.MAX_SUPPRESSORS - roleCounts[GROUP_ROLE.SUPPRESS]),
+      Math.max(0, remaining - (roleCounts[GROUP_ROLE.ANCHOR] === 0 ? 1 : 0))
+    );
+    for (let i = 0; i < suppressorsToAdd; i++) assignBest('suppressScore', GROUP_ROLE.SUPPRESS);
     for (const entry of scored) {
       if (!assigned.has(entry.bot.id)) {
         group.roles.set(entry.bot.id, GROUP_ROLE.ANCHOR);
         assigned.add(entry.bot.id);
       }
     }
-
   }
 
   updateSharedLastKnown(group, pos) {
