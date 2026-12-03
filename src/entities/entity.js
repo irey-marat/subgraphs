@@ -24,6 +24,9 @@ export class Entity {
     this.moveCooldown = 0;
     this.moveDirection = { dx: 0, dy: 0 };
     this.isMoving = false;
+    // Grid movement is instantaneous, so keep a short explicit movement window
+    // for weapon accuracy instead of relying on the never-updated isMoving flag.
+    this.movementUntil = 0;
 
     this.spriteElement = null;
     this.hpBarElement = null;
@@ -101,10 +104,12 @@ export class Entity {
     return metric === 'euclidean' ? Math.hypot(dx, dy) : Math.max(dx, dy);
   }
 
-  faceMovementDirection() {
+  faceMovementDirection(movementDurationMs = 150) {
     if (this.moveDirection.dx !== 0 || this.moveDirection.dy !== 0) {
+      const now = performance.now();
       this.facingAngle = Math.atan2(this.moveDirection.dy, this.moveDirection.dx);
-      this.lastMoveOrTurn = performance.now();
+      this.lastMoveOrTurn = now;
+      this.movementUntil = Math.max(this.movementUntil || 0, now + Math.max(0, movementDurationMs));
     }
   }
 
@@ -157,7 +162,8 @@ export class Entity {
 
     acc *= (1 - this.suppression * 0.5);
 
-    if (this.isMoving) acc *= (1 - weapon.movementPenalty);
+    const isMoving = this.isMoving || now < (this.movementUntil || 0);
+    if (isMoving) acc *= (1 - weapon.movementPenalty);
 
     const aimTime = weapon.aimTime || 250;
     const aimProgress = Math.max(0, Math.min(1, (now - this.lastMoveOrTurn) / aimTime));
@@ -193,20 +199,21 @@ export class Entity {
     if (this.isPlayer) this.faceTarget(targetGx, targetGy);
     this.updateSpriteRotation();
 
-    const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
-    this.world.soundManager.emitSound(this.gx, this.gy, loudness, 'gunshot', this);
-    this.world.createAlertPOI(this.gx, this.gy);
-
     const burst = weapon.burstCount > 1;
     const actualBurst = burst
       ? (weapon.burstCount > 2 ? weapon.burstCount + Math.floor(Math.random() * 3) - 1 : weapon.burstCount)
       : 1;
 
-    if (burst) {
-      this.fireBurst(targetGx, targetGy, weapon, actualBurst, options);
-    } else {
-      this.fireSingle(targetGx, targetGy, weapon);
-    }
+    // A guarded burst can be rejected before its first projectile. Only emit
+    // shot noise/alerts after confirming that at least one projectile fired.
+    const fired = burst
+      ? this.fireBurst(targetGx, targetGy, weapon, actualBurst, options)
+      : this.fireSingle(targetGx, targetGy, weapon);
+    if (!fired) return false;
+
+    const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
+    this.world.soundManager.emitSound(this.gx, this.gy, loudness, 'gunshot', this);
+    this.world.createAlertPOI(this.gx, this.gy);
     return true;
   }
 
@@ -256,6 +263,8 @@ export class Entity {
       }
     };
     fireNext();
+    // The first projectile is emitted synchronously; later rounds are queued.
+    return fired > 0;
   }
 
   fireSingle(targetGx, targetGy, weapon) {

@@ -67,9 +67,22 @@ export class World {
     this.lastSpawnCheck = 0;
 
     this._nextEntityId = 1;
+    this.respawnTimer = null;
+    this.respawnGeneration = 0;
+
+    // Sector loads mutate shared GridSystem state. Serialize every operation
+    // that replaces the active sector so async DB/assets work cannot interleave.
+    this._sectorOperationQueue = Promise.resolve();
+    this._sectorOperationCount = 0;
+    this._transitionPromise = null;
   }
 
-  async init() {
+  init() {
+    this.cancelPendingRespawn();
+    return this._enqueueSectorOperation(() => this._init());
+  }
+
+  async _init() {
     setProjectileClass(Projectile);
 
     await this.grid.loadSector(this.currentSectorId);
@@ -492,17 +505,43 @@ export class World {
     this.eventBus.emit('entity:removed', entity);
   }
 
+  cancelPendingRespawn() {
+    if (this.respawnTimer !== null) {
+      clearTimeout(this.respawnTimer);
+      this.respawnTimer = null;
+    }
+    this.respawnGeneration = (this.respawnGeneration || 0) + 1;
+    return this.respawnGeneration;
+  }
+
   onPlayerDeath() {
     this.selectedBeltSlot = null;
     this.eventBus.emit('belt:selection', null);
     this.eventBus.emit('player:died');
-    setTimeout(() => this.respawnPlayer(), 3000);
+
+    const generation = this.cancelPendingRespawn();
+    this.respawnTimer = setTimeout(() => {
+      if (generation !== this.respawnGeneration) return;
+      this.respawnTimer = null;
+      this.respawnPlayer(generation);
+    }, 3000);
   }
 
-  async respawnPlayer() {
+  async respawnPlayer(generation = this.respawnGeneration) {
+    if (generation !== this.respawnGeneration || !this.player) return;
     if (this.currentSectorId !== SAFE_ZONE.sectorId) {
       await this.transitionToSector(SAFE_ZONE.sectorId, SAFE_ZONE.gx, SAFE_ZONE.gy);
+      // If another sector transition was already underway, the request above
+      // joined it. Re-check and issue the safe-zone transition once that
+      // operation has released its lock.
+      if (generation !== this.respawnGeneration || !this.player) return;
+      if (this.currentSectorId !== SAFE_ZONE.sectorId) {
+        await this.transitionToSector(SAFE_ZONE.sectorId, SAFE_ZONE.gx, SAFE_ZONE.gy);
+      }
     }
+    // A save load or world reinitialization may invalidate this respawn while
+    // the sector transition is awaiting database/assets work.
+    if (generation !== this.respawnGeneration || !this.player) return;
     const player = this.player;
     player.hp = player.maxHp;
     player.suppression = 0;
@@ -631,6 +670,7 @@ export class World {
   }
 
   tryPlayerMove(dx, dy) {
+    if (this._sectorOperationCount > 0 || this._transitionPromise) return;
     if (!this.player || !this.grid.sector) return;
     if (this.player.moveCooldown > 0) return;
     const nx = this.player.gx + dx;
@@ -654,7 +694,22 @@ export class World {
   }
 
   handleTransition(tr) {
-    this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
+    return this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
+  }
+
+  _enqueueSectorOperation(operation) {
+    this._sectorOperationCount++;
+    const result = this._sectorOperationQueue.then(operation, operation);
+    // Keep the queue usable after a failed operation while returning the
+    // original rejection to the caller.
+    this._sectorOperationQueue = result.catch(() => {});
+    return result.finally(() => {
+      this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
+    });
+  }
+
+  whenSectorStable() {
+    return this._sectorOperationQueue;
   }
 
   clearTransientCombatState() {
@@ -675,7 +730,22 @@ export class World {
     }
   }
 
-  async transitionToSector(targetSectorId, entryGx, entryGy) {
+  transitionToSector(targetSectorId, entryGx, entryGy) {
+    // Repeated movement frames can encounter the same transition tile while
+    // loading. Do not enqueue duplicate sector changes.
+    if (this._transitionPromise) return this._transitionPromise;
+
+    const operation = this._enqueueSectorOperation(() =>
+      this._performSectorTransition(targetSectorId, entryGx, entryGy)
+    );
+    const tracked = operation.finally(() => {
+      if (this._transitionPromise === tracked) this._transitionPromise = null;
+    });
+    this._transitionPromise = tracked;
+    return tracked;
+  }
+
+  async _performSectorTransition(targetSectorId, entryGx, entryGy) {
     this.saveSectorState(this.currentSectorId);
 
     for (const [id, e] of Array.from(this.entities)) {
@@ -890,8 +960,16 @@ export class World {
     };
   }
 
-  async deserialize(data) {
+  deserialize(data) {
     if (!data) return;
+
+    // Invalidate a pending respawn immediately, even if a sector transition
+    // already owns the queue and the actual restore must wait for it.
+    this.cancelPendingRespawn();
+    return this._enqueueSectorOperation(() => this._deserialize(data));
+  }
+
+  async _deserialize(data) {
 
     // Projectiles and delayed combat callbacks are transient and are not saved.
     // Discard them before replacing the entity graph from the save.

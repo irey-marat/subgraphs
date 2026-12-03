@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         gwars.io -- subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-12-02
+// @version      2026-12-03
 // @description  Subgraphs/Недографы. Игра, основанная на gwars.io
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -2218,6 +2218,7 @@
       this.patrolIndex = 0;
       this.patrolPauseUntil = 0;
       this.lastSeenPlayerPos = null;
+      this.lastGroupContact = null;
       this.lastHeardSound = null;
       this.lastRadioContact = null;
       this.alertPosition = null;
@@ -2273,6 +2274,64 @@
     }
     pruneMemoryLog(now) {
       this.journal.prune(now);
+    }
+    syncPersistentGoal(situation, now) {
+      if (this.state === AI_STATE.COMBAT) return;
+      const contact = situation?.investigationFresh ? situation.investigationContact : null;
+      if (contact) {
+        const target = { gx: contact.gx, gy: contact.gy };
+        const evidence = contact.evidence || contact.type || "unknown";
+        const current = this.goal.active;
+        const sameInvestigation = current?.type === "investigate" && current.sectorId === this.world.currentSectorId && current.evidence === evidence && Math.max(Math.abs(current.targetGx - target.gx), Math.abs(current.targetGy - target.gy)) < 3;
+        if (sameInvestigation) {
+          current.confidence = contact.conf || contact.score || current.confidence || 0.25;
+        } else {
+          const wasInvestigating = current?.type === "investigate";
+          this.goal.set({
+            type: "investigate",
+            sectorId: this.world.currentSectorId,
+            targetGx: target.gx,
+            targetGy: target.gy,
+            evidence,
+            confidence: contact.conf || contact.score || 0.25,
+            stage: "listen"
+          }, now);
+          this.searchPhase = null;
+          this.searchPhaseStart = 0;
+          this.searchTargetPos = null;
+          this.logEvent(wasInvestigating ? "goal_retargeted" : "goal_started", {
+            goal: "investigate",
+            targetGx: target.gx,
+            targetGy: target.gy,
+            evidence
+          });
+        }
+        return;
+      }
+      if (this.goal.active?.type === "investigate") {
+        this.logEvent("goal_completed", {
+          goal: "investigate",
+          reason: "evidence_expired",
+          targetGx: this.goal.active.targetGx,
+          targetGy: this.goal.active.targetGy
+        });
+        this.goal.set({ type: "patrol", sectorId: this.world.currentSectorId }, now);
+        this.searchPhase = null;
+        this.searchPhaseStart = 0;
+        this.searchTargetPos = null;
+        return;
+      }
+      if (!this.goal.active && this.goal.suspended) this.goal.resume(now);
+      if (!this.goal.active || this.goal.active.type !== "patrol" || this.goal.active.sectorId !== this.world.currentSectorId) {
+        this.goal.set({ type: "patrol", sectorId: this.world.currentSectorId }, now);
+      }
+    }
+    setPersistentGoalStage(stage, now = performance.now()) {
+      const goal = this.goal?.active;
+      if (!goal || goal.type !== "investigate" || goal.stage === stage) return;
+      const previous = goal.stage || null;
+      goal.stage = stage;
+      this.logEvent("goal_progress", { goal: goal.type, from: previous, to: stage });
     }
     publishAllyAction(type, data) {
       const now = performance.now();
@@ -2353,6 +2412,11 @@
           ageMs: ageOf(this.lastSeenPlayerPos.time),
           conf: this.lastSeenPlayerPos.conf || 0.9
         } : null,
+        lastGroupContact: this.lastGroupContact ? {
+          ...this.lastGroupContact,
+          ageMs: ageOf(this.lastGroupContact.time),
+          time: void 0
+        } : null,
         lastHeardSound: this.lastHeardSound ? {
           ...this.lastHeardSound,
           ageMs: ageOf(this.lastHeardSound.time),
@@ -2401,6 +2465,12 @@
         else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : pos.time || now;
         delete pos.ageMs;
         this.lastSeenPlayerPos = pos;
+      }
+      if (data.lastGroupContact) {
+        const contact = { ...data.lastGroupContact };
+        contact.time = contact.ageMs !== void 0 ? restoreAge(contact.ageMs) : restoreLegacyTimestamp(contact.time);
+        delete contact.ageMs;
+        this.lastGroupContact = contact;
       }
       if (data.lastHeardSound) {
         const sound = { ...data.lastHeardSound };
@@ -2601,11 +2671,15 @@
         }
       }
       const shared = this.getGroupSharedLastKnown();
-      if (shared && (!this.lastSeenPlayerPos || shared.time > this.lastSeenPlayerPos.time)) {
-        if (shared.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD) {
-          this.lastSeenPlayerPos = { gx: shared.gx, gy: shared.gy, time: shared.time, conf: shared.conf };
-          this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
-        }
+      if (shared && shared.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD && (!this.lastGroupContact || shared.time > this.lastGroupContact.time)) {
+        this.lastGroupContact = {
+          gx: shared.gx,
+          gy: shared.gy,
+          time: shared.time,
+          conf: shared.conf,
+          evidence: "ally_visual"
+        };
+        this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
       }
       if (gain > 0) {
         this.awareness = Math.min(AWARENESS_MAX, this.awareness + gain);
@@ -2629,6 +2703,12 @@
         const age = Math.max(0, now - this.lastRadioContact.time);
         if (age <= 6e3) {
           candidates.push({ ...this.lastRadioContact, age, score: (this.lastRadioContact.conf || 0.65) * Math.exp(-age / 3500) });
+        }
+      }
+      if (this.lastGroupContact) {
+        const age = Math.max(0, now - this.lastGroupContact.time);
+        if (age <= 6e3) {
+          candidates.push({ ...this.lastGroupContact, evidence: "ally_visual", age, score: (this.lastGroupContact.conf || 0.65) * Math.exp(-age / 3500) });
         }
       }
       if (this.lastHeardSound) {
@@ -2722,6 +2802,11 @@
       if (situation.awarenessState === "combat") {
         scores[INTENT.HOLD] += 15;
         scores[INTENT.PUSH] += 10;
+      }
+      if (this.goal?.active?.type === "investigate" && !situation.playerVisible) {
+        scores[INTENT.SEARCH] += 18;
+      } else if (this.goal?.active?.type === "patrol" && !situation.investigationFresh) {
+        scores[INTENT.PATROL] += 8;
       }
       if (role === GROUP_ROLE.SUPPRESS) {
         scores[INTENT.HOLD] += 30;
@@ -3013,12 +3098,12 @@
           }
           break;
         case RADIO_MSG_TYPE.UNDER_FIRE:
-          if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+          if (Number.isFinite(msg.data?.fromGx) && Number.isFinite(msg.data?.fromGy) && (!this.lastRadioContact || msg.time > this.lastRadioContact.time)) {
             this.lastRadioContact = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.78, evidence: "radio_under_fire", senderId: msg.sender?.id ?? null };
-            this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
-            this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
-            this.forceThink();
           }
+          this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
+          this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
+          this.forceThink();
           break;
         case RADIO_MSG_TYPE.MOVE_ASIDE:
           if (this.tempMoveTarget && now - this.lastMoveRequestTime < 2e3) return;
@@ -3179,20 +3264,12 @@
         });
         return;
       }
-      if (source && source.gx !== void 0) {
-        this.lastSeenPlayerPos = { gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 };
-        this.publishSharedLastKnown({ gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 });
-        this.logEvent("damage_taken", {
-          fromGx: source.gx,
-          fromGy: source.gy,
-          damage,
-          time: performance.now()
-        });
-      }
-      this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {
-        fromGx: source?.gx ?? this.entity.gx,
-        fromGy: source?.gy ?? this.entity.gy
+      this.logEvent("damage_taken", {
+        sourceId: source?.id ?? null,
+        damage,
+        time: performance.now()
       });
+      this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {});
       if (this.state !== AI_STATE.COMBAT) {
         this.state = AI_STATE.COMBAT;
         this.stateEntryTime = performance.now();
@@ -3301,7 +3378,7 @@
       this.entity.gx = gx;
       this.entity.gy = gy;
       this.entity.moveDirection = { dx, dy };
-      this.entity.faceMovementDirection();
+      this.entity.faceMovementDirection(this.getMoveDelay());
       this.entity.updateSpriteRotation();
       this.world.soundManager.emitSound(gx, gy, SOUND_LOUDNESS.footstep, "footstep", this.entity);
       this.lastMoveTime = now;
@@ -3734,6 +3811,8 @@
       const shotGx = targetGx + offsetX;
       const shotGy = targetGy + offsetY;
       if (this.isFriendlyInShotCorridor(shotGx, shotGy, weapon)) return false;
+      const groupManager = this.getGroupManager();
+      if (groupManager && !groupManager.canShoot(this.entity, shotGx, shotGy, now)) return false;
       const originGx = this.entity.gx;
       const originGy = this.entity.gy;
       const weaponId = this.entity.currentWeaponId;
@@ -3806,6 +3885,7 @@
         this.goal.resume(now);
       }
       if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+      this.syncPersistentGoal(situation, now);
       this.wasInCombat = this.state === AI_STATE.COMBAT;
       this.wasPlayerVisible = situation.playerVisible;
       this.wasLowHealth = isLowHealth;
@@ -3984,7 +4064,9 @@
     }
     executeSearch(now, situation) {
       this.tryUseMedkit(now);
-      const investigation = situation.investigationPosition || (this.lastSeenPlayerPos ? { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null);
+      const goal = this.goal?.active;
+      const goalTarget = goal?.type === "investigate" && goal.sectorId === this.world.currentSectorId ? { gx: goal.targetGx, gy: goal.targetGy } : null;
+      const investigation = situation.investigationFresh ? goalTarget || situation.investigationPosition : null;
       if (!investigation) {
         this.executePatrol(now, situation);
         return;
@@ -3993,6 +4075,7 @@
         this.searchPhase = "listen";
         this.searchPhaseStart = now;
       }
+      this.setPersistentGoalStage(this.searchPhase === "listen" ? "listen" : "approach", now);
       const phaseElapsed = now - this.searchPhaseStart;
       if (this.searchPhase === "listen") {
         const listenDur = AI_CONFIG.LISTEN_DURATION_MIN_MS + Math.random() * (AI_CONFIG.LISTEN_DURATION_MAX_MS - AI_CONFIG.LISTEN_DURATION_MIN_MS);
@@ -4011,6 +4094,7 @@
       if (d > 1.5) {
         this.moveToward(investigation.gx, investigation.gy);
       } else {
+        this.setPersistentGoalStage("sweep", now);
         if (!this.searchTargetPos) {
           this.searchTargetPos = this.findSearchPosition(investigation);
         }
@@ -4445,6 +4529,7 @@
       this.moveCooldown = 0;
       this.moveDirection = { dx: 0, dy: 0 };
       this.isMoving = false;
+      this.movementUntil = 0;
       this.spriteElement = null;
       this.hpBarElement = null;
       this.facingAngle = 0;
@@ -4514,10 +4599,12 @@
       const dy = Math.abs(targetGy - this.gy);
       return metric === "euclidean" ? Math.hypot(dx, dy) : Math.max(dx, dy);
     }
-    faceMovementDirection() {
+    faceMovementDirection(movementDurationMs = 150) {
       if (this.moveDirection.dx !== 0 || this.moveDirection.dy !== 0) {
+        const now = performance.now();
         this.facingAngle = Math.atan2(this.moveDirection.dy, this.moveDirection.dx);
-        this.lastMoveOrTurn = performance.now();
+        this.lastMoveOrTurn = now;
+        this.movementUntil = Math.max(this.movementUntil || 0, now + Math.max(0, movementDurationMs));
       }
     }
     faceTarget(targetGx, targetGy) {
@@ -4560,7 +4647,8 @@
       const now = performance.now();
       let acc = weapon.accuracy;
       acc *= 1 - this.suppression * 0.5;
-      if (this.isMoving) acc *= 1 - weapon.movementPenalty;
+      const isMoving = this.isMoving || now < (this.movementUntil || 0);
+      if (isMoving) acc *= 1 - weapon.movementPenalty;
       const aimTime = weapon.aimTime || 250;
       const aimProgress = Math.max(0, Math.min(1, (now - this.lastMoveOrTurn) / aimTime));
       acc *= 0.55 + 0.45 * aimProgress;
@@ -4593,16 +4681,13 @@
       if (!visible) return false;
       if (this.isPlayer) this.faceTarget(targetGx, targetGy);
       this.updateSpriteRotation();
+      const burst = weapon.burstCount > 1;
+      const actualBurst = burst ? weapon.burstCount > 2 ? weapon.burstCount + Math.floor(Math.random() * 3) - 1 : weapon.burstCount : 1;
+      const fired = burst ? this.fireBurst(targetGx, targetGy, weapon, actualBurst, options) : this.fireSingle(targetGx, targetGy, weapon);
+      if (!fired) return false;
       const loudness = SOUND_LOUDNESS[weapon.ammoId] || 0.5;
       this.world.soundManager.emitSound(this.gx, this.gy, loudness, "gunshot", this);
       this.world.createAlertPOI(this.gx, this.gy);
-      const burst = weapon.burstCount > 1;
-      const actualBurst = burst ? weapon.burstCount > 2 ? weapon.burstCount + Math.floor(Math.random() * 3) - 1 : weapon.burstCount : 1;
-      if (burst) {
-        this.fireBurst(targetGx, targetGy, weapon, actualBurst, options);
-      } else {
-        this.fireSingle(targetGx, targetGy, weapon);
-      }
       return true;
     }
     fireBurst(targetGx, targetGy, weapon, burstCount, options = {}) {
@@ -4648,6 +4733,7 @@
         }
       };
       fireNext();
+      return fired > 0;
     }
     fireSingle(targetGx, targetGy, weapon) {
       if (this.currentAmmo <= 0) {
@@ -5330,8 +5416,17 @@
       this.lastRemoteTick = 0;
       this.lastSpawnCheck = 0;
       this._nextEntityId = 1;
+      this.respawnTimer = null;
+      this.respawnGeneration = 0;
+      this._sectorOperationQueue = Promise.resolve();
+      this._sectorOperationCount = 0;
+      this._transitionPromise = null;
     }
-    async init() {
+    init() {
+      this.cancelPendingRespawn();
+      return this._enqueueSectorOperation(() => this._init());
+    }
+    async _init() {
       setProjectileClass(Projectile);
       await this.grid.loadSector(this.currentSectorId);
       await this.assets.preloadLevel(this.grid.sector);
@@ -5706,16 +5801,35 @@
       }
       this.eventBus.emit("entity:removed", entity);
     }
+    cancelPendingRespawn() {
+      if (this.respawnTimer !== null) {
+        clearTimeout(this.respawnTimer);
+        this.respawnTimer = null;
+      }
+      this.respawnGeneration = (this.respawnGeneration || 0) + 1;
+      return this.respawnGeneration;
+    }
     onPlayerDeath() {
       this.selectedBeltSlot = null;
       this.eventBus.emit("belt:selection", null);
       this.eventBus.emit("player:died");
-      setTimeout(() => this.respawnPlayer(), 3e3);
+      const generation = this.cancelPendingRespawn();
+      this.respawnTimer = setTimeout(() => {
+        if (generation !== this.respawnGeneration) return;
+        this.respawnTimer = null;
+        this.respawnPlayer(generation);
+      }, 3e3);
     }
-    async respawnPlayer() {
+    async respawnPlayer(generation = this.respawnGeneration) {
+      if (generation !== this.respawnGeneration || !this.player) return;
       if (this.currentSectorId !== SAFE_ZONE.sectorId) {
         await this.transitionToSector(SAFE_ZONE.sectorId, SAFE_ZONE.gx, SAFE_ZONE.gy);
+        if (generation !== this.respawnGeneration || !this.player) return;
+        if (this.currentSectorId !== SAFE_ZONE.sectorId) {
+          await this.transitionToSector(SAFE_ZONE.sectorId, SAFE_ZONE.gx, SAFE_ZONE.gy);
+        }
       }
+      if (generation !== this.respawnGeneration || !this.player) return;
       const player = this.player;
       player.hp = player.maxHp;
       player.suppression = 0;
@@ -5837,6 +5951,7 @@
       }
     }
     tryPlayerMove(dx, dy) {
+      if (this._sectorOperationCount > 0 || this._transitionPromise) return;
       if (!this.player || !this.grid.sector) return;
       if (this.player.moveCooldown > 0) return;
       const nx = this.player.gx + dx;
@@ -5859,7 +5974,19 @@
       this.poiManager.createAlert({ sectorId: this.currentSectorId, gx, gy });
     }
     handleTransition(tr) {
-      this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
+      return this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
+    }
+    _enqueueSectorOperation(operation) {
+      this._sectorOperationCount++;
+      const result = this._sectorOperationQueue.then(operation, operation);
+      this._sectorOperationQueue = result.catch(() => {
+      });
+      return result.finally(() => {
+        this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
+      });
+    }
+    whenSectorStable() {
+      return this._sectorOperationQueue;
     }
     clearTransientCombatState() {
       this.taskQueue.clear();
@@ -5875,7 +6002,18 @@
         this.player.reloadEndTime = 0;
       }
     }
-    async transitionToSector(targetSectorId, entryGx, entryGy) {
+    transitionToSector(targetSectorId, entryGx, entryGy) {
+      if (this._transitionPromise) return this._transitionPromise;
+      const operation = this._enqueueSectorOperation(
+        () => this._performSectorTransition(targetSectorId, entryGx, entryGy)
+      );
+      const tracked = operation.finally(() => {
+        if (this._transitionPromise === tracked) this._transitionPromise = null;
+      });
+      this._transitionPromise = tracked;
+      return tracked;
+    }
+    async _performSectorTransition(targetSectorId, entryGx, entryGy) {
       this.saveSectorState(this.currentSectorId);
       for (const [id, e] of Array.from(this.entities)) {
         if (e.isPlayer) continue;
@@ -6061,8 +6199,12 @@
         nextEntityId: this._nextEntityId
       };
     }
-    async deserialize(data) {
+    deserialize(data) {
       if (!data) return;
+      this.cancelPendingRespawn();
+      return this._enqueueSectorOperation(() => this._deserialize(data));
+    }
+    async _deserialize(data) {
       this.clearTransientCombatState();
       this._nextEntityId = data.nextEntityId || 1;
       this.currentSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
@@ -7766,6 +7908,7 @@
       return data;
     }
     async saveAuto() {
+      if (this.world.whenSectorStable) await this.world.whenSectorStable();
       const data = this.world.serialize();
       data.version = SAVE_VERSION;
       const prev = await this.db.get("saves", AUTO_KEY);
@@ -7775,6 +7918,7 @@
     }
     async saveManual(slot) {
       if (slot < 1 || slot > MANUAL_MAX) return false;
+      if (this.world.whenSectorStable) await this.world.whenSectorStable();
       const key = MANUAL_KEY_PREFIX + slot;
       const data = this.world.serialize();
       data.version = SAVE_VERSION;

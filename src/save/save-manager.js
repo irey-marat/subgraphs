@@ -61,6 +61,7 @@ export class SaveManager {
   }
 
   async saveAuto() {
+    if (this.world.whenSectorStable) await this.world.whenSectorStable();
     const data = this.world.serialize();
     data.version = SAVE_VERSION;
     const prev = await this.db.get('saves', AUTO_KEY);
@@ -71,6 +72,7 @@ export class SaveManager {
 
   async saveManual(slot) {
     if (slot < 1 || slot > MANUAL_MAX) return false;
+    if (this.world.whenSectorStable) await this.world.whenSectorStable();
     const key = MANUAL_KEY_PREFIX + slot;
     const data = this.world.serialize();
     data.version = SAVE_VERSION;

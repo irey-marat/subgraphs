@@ -100,6 +100,7 @@ export class BotBrain {
     this.patrolPauseUntil = 0;
 
     this.lastSeenPlayerPos = null;
+    this.lastGroupContact = null;
     this.lastHeardSound = null;
     this.lastRadioContact = null;
     this.alertPosition = null;
@@ -168,6 +169,72 @@ export class BotBrain {
 
   pruneMemoryLog(now) {
     this.journal.prune(now);
+  }
+
+  syncPersistentGoal(situation, now) {
+    // Combat is an interruption layer. Keep the underlying non-combat goal
+    // suspended until the combat state has actually ended.
+    if (this.state === AI_STATE.COMBAT) return;
+
+    const contact = situation?.investigationFresh ? situation.investigationContact : null;
+    if (contact) {
+      const target = { gx: contact.gx, gy: contact.gy };
+      const evidence = contact.evidence || contact.type || 'unknown';
+      const current = this.goal.active;
+      const sameInvestigation = current?.type === 'investigate' &&
+        current.sectorId === this.world.currentSectorId &&
+        current.evidence === evidence &&
+        Math.max(Math.abs(current.targetGx - target.gx), Math.abs(current.targetGy - target.gy)) < 3;
+
+      if (sameInvestigation) {
+        // Refresh evidence without resetting the goal's age or progress.
+        current.confidence = contact.conf || contact.score || current.confidence || 0.25;
+      } else {
+        const wasInvestigating = current?.type === 'investigate';
+        this.goal.set({
+          type: 'investigate',
+          sectorId: this.world.currentSectorId,
+          targetGx: target.gx,
+          targetGy: target.gy,
+          evidence,
+          confidence: contact.conf || contact.score || 0.25,
+          stage: 'listen'
+        }, now);
+        this.searchPhase = null;
+        this.searchPhaseStart = 0;
+        this.searchTargetPos = null;
+        this.logEvent(wasInvestigating ? 'goal_retargeted' : 'goal_started', {
+          goal: 'investigate', targetGx: target.gx, targetGy: target.gy, evidence
+        });
+      }
+      return;
+    }
+
+    if (this.goal.active?.type === 'investigate') {
+      this.logEvent('goal_completed', {
+        goal: 'investigate', reason: 'evidence_expired',
+        targetGx: this.goal.active.targetGx, targetGy: this.goal.active.targetGy
+      });
+      this.goal.set({ type: 'patrol', sectorId: this.world.currentSectorId }, now);
+      this.searchPhase = null;
+      this.searchPhaseStart = 0;
+      this.searchTargetPos = null;
+      return;
+    }
+
+    if (!this.goal.active && this.goal.suspended) this.goal.resume(now);
+    if (!this.goal.active || this.goal.active.type !== 'patrol' ||
+        this.goal.active.sectorId !== this.world.currentSectorId) {
+      this.goal.set({ type: 'patrol', sectorId: this.world.currentSectorId }, now);
+    }
+  }
+
+  setPersistentGoalStage(stage, now = performance.now()) {
+    const goal = this.goal?.active;
+    if (!goal || goal.type !== 'investigate' || goal.stage === stage) return;
+    const previous = goal.stage || null;
+    goal.stage = stage;
+    this.logEvent('goal_progress', { goal: goal.type, from: previous, to: stage });
   }
 
   publishAllyAction(type, data) {
@@ -269,6 +336,11 @@ export class BotBrain {
         ageMs: ageOf(this.lastSeenPlayerPos.time),
         conf: this.lastSeenPlayerPos.conf || 0.9
       } : null,
+      lastGroupContact: this.lastGroupContact ? {
+        ...this.lastGroupContact,
+        ageMs: ageOf(this.lastGroupContact.time),
+        time: undefined
+      } : null,
       lastHeardSound: this.lastHeardSound ? {
         ...this.lastHeardSound,
         ageMs: ageOf(this.lastHeardSound.time),
@@ -319,6 +391,12 @@ export class BotBrain {
       else pos.time = pos.time > now ? now - LOST_TARGET_SEARCH_MS - 1 : (pos.time || now);
       delete pos.ageMs;
       this.lastSeenPlayerPos = pos;
+    }
+    if (data.lastGroupContact) {
+      const contact = { ...data.lastGroupContact };
+      contact.time = contact.ageMs !== undefined ? restoreAge(contact.ageMs) : restoreLegacyTimestamp(contact.time);
+      delete contact.ageMs;
+      this.lastGroupContact = contact;
     }
     if (data.lastHeardSound) {
       const sound = { ...data.lastHeardSound };
@@ -551,11 +629,16 @@ export class BotBrain {
     }
 
     const shared = this.getGroupSharedLastKnown();
-    if (shared && (!this.lastSeenPlayerPos || shared.time > this.lastSeenPlayerPos.time)) {
-      if (shared.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD) {
-        this.lastSeenPlayerPos = { gx: shared.gx, gy: shared.gy, time: shared.time, conf: shared.conf };
-        this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
-      }
+    // A squadmate's sighting is useful evidence, but it is not this bot's
+    // direct visual confirmation. Keep its provenance separate so it cannot
+    // refresh lastSeenPlayerPos or unlock combat actions that require LOS.
+    if (shared && shared.conf >= GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD &&
+        (!this.lastGroupContact || shared.time > this.lastGroupContact.time)) {
+      this.lastGroupContact = {
+        gx: shared.gx, gy: shared.gy, time: shared.time,
+        conf: shared.conf, evidence: 'ally_visual'
+      };
+      this.awareness = Math.min(AWARENESS_MAX, this.awareness + 4);
     }
 
     if (gain > 0) {
@@ -583,6 +666,12 @@ export class BotBrain {
       const age = Math.max(0, now - this.lastRadioContact.time);
       if (age <= 6000) {
         candidates.push({ ...this.lastRadioContact, age, score: (this.lastRadioContact.conf || 0.65) * Math.exp(-age / 3500) });
+      }
+    }
+    if (this.lastGroupContact) {
+      const age = Math.max(0, now - this.lastGroupContact.time);
+      if (age <= 6000) {
+        candidates.push({ ...this.lastGroupContact, evidence: 'ally_visual', age, score: (this.lastGroupContact.conf || 0.65) * Math.exp(-age / 3500) });
       }
     }
     if (this.lastHeardSound) {
@@ -690,6 +779,14 @@ export class BotBrain {
     if (situation.awarenessState === 'combat') {
       scores[INTENT.HOLD] += 15;
       scores[INTENT.PUSH] += 10;
+    }
+
+    // The persistent goal is a long-lived preference; local combat and safety
+    // signals still have priority over it.
+    if (this.goal?.active?.type === 'investigate' && !situation.playerVisible) {
+      scores[INTENT.SEARCH] += 18;
+    } else if (this.goal?.active?.type === 'patrol' && !situation.investigationFresh) {
+      scores[INTENT.PATROL] += 8;
     }
 
     if (role === GROUP_ROLE.SUPPRESS) {
@@ -1023,12 +1120,15 @@ export class BotBrain {
         }
         break;
       case RADIO_MSG_TYPE.UNDER_FIRE:
-        if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
+        if (Number.isFinite(msg.data?.fromGx) && Number.isFinite(msg.data?.fromGy) &&
+            (!this.lastRadioContact || msg.time > this.lastRadioContact.time)) {
           this.lastRadioContact = { gx: msg.data.fromGx, gy: msg.data.fromGy, time: msg.time, conf: 0.78, evidence: 'radio_under_fire', senderId: msg.sender?.id ?? null };
-          this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
-          this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
-          this.forceThink();
         }
+        // Being told that an ally is under fire is actionable even when the
+        // ally cannot identify the shooter. Do not invent a contact location.
+        this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO * 1.5);
+        this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
+        this.forceThink();
         break;
       case RADIO_MSG_TYPE.MOVE_ASIDE:
         if (this.tempMoveTarget && now - this.lastMoveRequestTime < 2000) return;
@@ -1195,20 +1295,15 @@ export class BotBrain {
       });
       return;
     }
-    if (source && source.gx !== undefined) {
-      this.lastSeenPlayerPos = { gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 };
-      this.publishSharedLastKnown({ gx: source.gx, gy: source.gy, time: performance.now(), conf: 0.9 });
-      this.logEvent('damage_taken', {
-        fromGx: source.gx,
-        fromGy: source.gy,
-        damage,
-        time: performance.now()
-      });
-    }
-    this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {
-      fromGx: source?.gx ?? this.entity.gx,
-      fromGy: source?.gy ?? this.entity.gy
+    this.logEvent('damage_taken', {
+      sourceId: source?.id ?? null,
+      damage,
+      time: performance.now()
     });
+    // Damage identifies that a hostile threat exists, not its exact current
+    // coordinates. The source may be outside LOS or may have moved since the
+    // projectile was fired, so do not promote its live position to a sighting.
+    this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {});
     if (this.state !== AI_STATE.COMBAT) {
       this.state = AI_STATE.COMBAT;
       this.stateEntryTime = performance.now();
@@ -1326,7 +1421,7 @@ export class BotBrain {
     this.entity.gx = gx;
     this.entity.gy = gy;
     this.entity.moveDirection = { dx, dy };
-    this.entity.faceMovementDirection();
+    this.entity.faceMovementDirection(this.getMoveDelay());
     this.entity.updateSpriteRotation();
     this.world.soundManager.emitSound(gx, gy, SOUND_LOUDNESS.footstep, 'footstep', this.entity);
     this.lastMoveTime = now;
@@ -1811,6 +1906,8 @@ export class BotBrain {
     const shotGx = targetGx + offsetX;
     const shotGy = targetGy + offsetY;
     if (this.isFriendlyInShotCorridor(shotGx, shotGy, weapon)) return false;
+    const groupManager = this.getGroupManager();
+    if (groupManager && !groupManager.canShoot(this.entity, shotGx, shotGy, now)) return false;
 
     const originGx = this.entity.gx;
     const originGy = this.entity.gy;
@@ -1890,6 +1987,8 @@ export class BotBrain {
       this.goal.resume(now);
     }
     if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
+
+    this.syncPersistentGoal(situation, now);
 
     this.wasInCombat = this.state === AI_STATE.COMBAT;
     this.wasPlayerVisible = situation.playerVisible;
@@ -2094,7 +2193,13 @@ export class BotBrain {
 
   executeSearch(now, situation) {
     this.tryUseMedkit(now);
-    const investigation = situation.investigationPosition || (this.lastSeenPlayerPos ? { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null);
+    const goal = this.goal?.active;
+    const goalTarget = goal?.type === 'investigate' && goal.sectorId === this.world.currentSectorId
+      ? { gx: goal.targetGx, gy: goal.targetGy }
+      : null;
+    const investigation = situation.investigationFresh
+      ? (goalTarget || situation.investigationPosition)
+      : null;
     if (!investigation) {
       this.executePatrol(now, situation);
       return;
@@ -2104,6 +2209,7 @@ export class BotBrain {
       this.searchPhase = 'listen';
       this.searchPhaseStart = now;
     }
+    this.setPersistentGoalStage(this.searchPhase === 'listen' ? 'listen' : 'approach', now);
 
     const phaseElapsed = now - this.searchPhaseStart;
 
@@ -2125,6 +2231,7 @@ export class BotBrain {
     if (d > 1.5) {
       this.moveToward(investigation.gx, investigation.gy);
     } else {
+      this.setPersistentGoalStage('sweep', now);
       if (!this.searchTargetPos) {
         this.searchTargetPos = this.findSearchPosition(investigation);
       }
