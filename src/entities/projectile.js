@@ -41,7 +41,7 @@ export class Projectile {
       this.isRocket = false;
       this.startGx = Math.floor(startGx);
       this.startGy = Math.floor(startGy);
-      this.createdAt = performance.now();
+      this.createdAt = world.clock.now();
       this.alive = true;
       this.element = null;
       this.visualHeightPx = 0;
@@ -67,7 +67,7 @@ export class Projectile {
 
     this.startGx = Math.floor(startGx);
     this.startGy = Math.floor(startGy);
-    this.createdAt = performance.now();
+    this.createdAt = world.clock.now();
     this.alive = true;
 
     this.element = null;
@@ -209,7 +209,7 @@ export class Projectile {
 
   updateGrenade(dt) {
     const g = this.grenade;
-    const now = performance.now();
+    const now = this.world.clock.now();
     const elapsed = now - g.throwTime;
 
     if (elapsed >= g.fuseTime) {
@@ -235,7 +235,6 @@ export class Projectile {
         radiusCells: 2,
         shrapnelCount: 6,
         shrapnelRange: 3,
-        owner: this.owner
       });
     } else if (itemId === 'grenade_smoke') {
       this.world.createSmokeCloud({
@@ -244,7 +243,6 @@ export class Projectile {
         gy: Math.floor(g.targetGy),
         radius: 3,
         duration: 5000,
-        owner: this.owner
       });
     }
   }

@@ -14,7 +14,7 @@ export class SoundManager {
       id: this.nextSoundId++,
       gx, gy, loudness, type, source,
       sourceId: source?.id ?? null,
-      time: performance.now()
+      time: this.world.clock.now()
     };
     this.soundEvents.push(event);
     return event.id;
@@ -61,7 +61,7 @@ export class SoundManager {
     return this.getSoundsAt(targetGx, targetGy, now, options)[0] || null;
   }
 
-  getActiveSounds(now = performance.now()) {
+  getActiveSounds(now = this.world.clock.now()) {
     this.soundEvents = this.soundEvents.filter((s) => now - s.time < 500);
     return this.soundEvents.slice();
   }

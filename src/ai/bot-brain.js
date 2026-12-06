@@ -46,6 +46,8 @@ const SOUND_ERROR_TYPE_MULT = {
 };
 
 const MEMORY_LOG_MAX = 12;
+const NEVER = -1e12;
+
 const MEMORY_TTL = {
   intent_changed: 12000,
   intent_started: 12000,
@@ -73,7 +75,7 @@ export class BotBrain {
     };
 
     this.state = AI_STATE.PATROL;
-    this.stateEntryTime = performance.now();
+    this.stateEntryTime = this.world.clock.now();
 
     this.currentIntent = INTENT.PATROL;
     this.intentExpiry = 0;
@@ -83,10 +85,10 @@ export class BotBrain {
 
     this.awareness = 0;
 
-    this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL });
+    this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL, now: () => this.world.clock.now() });
     // Patrol is the initial standing task; combat temporarily interrupts it.
-    this.goal = new PersistentGoal({ type: 'patrol' });
-    this.combatImprint = new CombatImprint();
+    this.goal = new PersistentGoal({ type: 'patrol' }, () => this.world.clock.now());
+    this.combatImprint = new CombatImprint({ now: () => this.world.clock.now() });
     this.lastCombatPosition = null;
     // Compatibility accessor for older save/test integrations using memoryLog.
     Object.defineProperty(this, 'memoryLog', {
@@ -115,20 +117,20 @@ export class BotBrain {
     this.searchPhaseStart = 0;
 
     this.interest = 0;
-    this.lastInterestDecay = performance.now();
+    this.lastInterestDecay = this.world.clock.now();
     this.lastAwarenessDecay = this.lastInterestDecay;
     this.heardSoundIds = new Set();
     this.perceptionSnapshot = null;
 
-    this.lastThinkTime = 0;
-    this.lastMoveTime = 0;
-    this.lastStrafeTime = 0;
-    this.lastShotTime = 0;
-    this.lastBurstEndTime = 0;
-    this.lastGrenadeTime = 0;
-    this.lastMedkitTime = 0;
+    this.lastThinkTime = NEVER;
+    this.lastMoveTime = NEVER;
+    this.lastStrafeTime = NEVER;
+    this.lastShotTime = NEVER;
+    this.lastBurstEndTime = NEVER;
+    this.lastGrenadeTime = NEVER;
+    this.lastMedkitTime = NEVER;
     this.holdFireUntil = 0;
-    this.lastSuppressiveFireTime = 0;
+    this.lastSuppressiveFireTime = NEVER;
     this.suppressiveAimStartTime = 0;
 
     this.isAiming = false;
@@ -137,9 +139,9 @@ export class BotBrain {
     this.tempMoveTarget = null;
     this.tempMoveExpiry = 0;
     this.pendingMoveRequest = null;
-    this.lastMoveRequestTime = 0;
+    this.lastMoveRequestTime = NEVER;
 
-    this.lastSentSpottedTime = 0;
+    this.lastSentSpottedTime = NEVER;
     this.lastPublishedAllyAction = null;
     this.lastSentPlayerPos = null;
     this.lastReceivedMsgIds = new Set();
@@ -163,7 +165,7 @@ export class BotBrain {
   }
 
   logEvent(type, data, customTtl) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     this.journal.add(type, data || {}, customTtl, now);
   }
 
@@ -229,7 +231,7 @@ export class BotBrain {
     }
   }
 
-  setPersistentGoalStage(stage, now = performance.now()) {
+  setPersistentGoalStage(stage, now = this.world.clock.now()) {
     const goal = this.goal?.active;
     if (!goal || goal.type !== 'investigate' || goal.stage === stage) return;
     const previous = goal.stage || null;
@@ -238,7 +240,7 @@ export class BotBrain {
   }
 
   publishAllyAction(type, data) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     const previous = this.lastPublishedAllyAction;
     const sameType = previous && previous.type === type;
     const sameData = previous && JSON.stringify(previous.data) === JSON.stringify(data || {});
@@ -259,7 +261,7 @@ export class BotBrain {
   }
 
   readContext() {
-    const now = performance.now();
+    const now = this.world.clock.now();
     this.pruneMemoryLog(now);
 
     const ctx = {
@@ -320,8 +322,8 @@ export class BotBrain {
   }
 
   serializeState() {
-    const now = performance.now();
-    const ageOf = (time) => time ? Math.max(0, now - time) : null;
+    const now = this.world.clock.now();
+    const ageOf = (time) => Number.isFinite(time) ? Math.max(0, now - time) : null;
     return {
       state: this.state,
       currentIntent: this.currentIntent,
@@ -372,8 +374,9 @@ export class BotBrain {
 
   deserializeState(data) {
     if (!data) return;
-    const now = performance.now();
+    const now = this.world.clock.now();
     const restoreAge = (age) => age === null || age === undefined ? 0 : now - Math.max(0, age);
+    const restoreEventAge = (age) => age === null || age === undefined ? NEVER : now - Math.max(0, age);
     const restoreLegacyTimestamp = (time) => (time === undefined || time === null || time > now) ? 0 : time;
     if (data.state) this.state = data.state;
     if (data.currentIntent) this.currentIntent = data.currentIntent;
@@ -419,14 +422,14 @@ export class BotBrain {
       this.patrolRoute = data.patrolRoute;
     }
     if (data.patrolIndex !== undefined) this.patrolIndex = data.patrolIndex;
-    if (data.lastShotAgeMs !== undefined) this.lastShotTime = restoreAge(data.lastShotAgeMs);
-    else if (data.lastShotTime !== undefined) this.lastShotTime = restoreLegacyTimestamp(data.lastShotTime);
-    if (data.lastBurstEndAgeMs !== undefined) this.lastBurstEndTime = restoreAge(data.lastBurstEndAgeMs);
-    else if (data.lastBurstEndTime !== undefined) this.lastBurstEndTime = restoreLegacyTimestamp(data.lastBurstEndTime);
-    if (data.lastGrenadeAgeMs !== undefined) this.lastGrenadeTime = restoreAge(data.lastGrenadeAgeMs);
-    else if (data.lastGrenadeTime !== undefined) this.lastGrenadeTime = restoreLegacyTimestamp(data.lastGrenadeTime);
-    if (data.lastMedkitAgeMs !== undefined) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
-    else if (data.lastMedkitTime !== undefined) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
+    if (data.lastShotAgeMs !== undefined) this.lastShotTime = restoreEventAge(data.lastShotAgeMs);
+    else if (data.lastShotTime !== undefined) this.lastShotTime = data.lastShotTime > 0 ? restoreLegacyTimestamp(data.lastShotTime) : NEVER;
+    if (data.lastBurstEndAgeMs !== undefined) this.lastBurstEndTime = restoreEventAge(data.lastBurstEndAgeMs);
+    else if (data.lastBurstEndTime !== undefined) this.lastBurstEndTime = data.lastBurstEndTime > 0 ? restoreLegacyTimestamp(data.lastBurstEndTime) : NEVER;
+    if (data.lastGrenadeAgeMs !== undefined) this.lastGrenadeTime = restoreEventAge(data.lastGrenadeAgeMs);
+    else if (data.lastGrenadeTime !== undefined) this.lastGrenadeTime = data.lastGrenadeTime > 0 ? restoreLegacyTimestamp(data.lastGrenadeTime) : NEVER;
+    if (data.lastMedkitAgeMs !== undefined) this.lastMedkitTime = restoreEventAge(data.lastMedkitAgeMs);
+    else if (data.lastMedkitTime !== undefined) this.lastMedkitTime = data.lastMedkitTime > 0 ? restoreLegacyTimestamp(data.lastMedkitTime) : NEVER;
     if (Array.isArray(data.memoryLog)) {
       const normalizedMemory = data.memoryLog.map((entry) => {
         if (entry.ageMs !== undefined) return entry;
@@ -468,14 +471,14 @@ export class BotBrain {
   }
 
   forceThink() {
-    this.lastThinkTime = 0;
+    this.lastThinkTime = NEVER;
   }
 
   computePathExpiry(pathLength) {
     if (!pathLength || pathLength < SHORT_PATH_CELLS) {
-      return performance.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
+      return this.world.clock.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
     }
-    return performance.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
+    return this.world.clock.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
   }
 
   getGroupManager() {
@@ -574,7 +577,7 @@ export class BotBrain {
     return this.perceptionSnapshot;
   }
 
-  getPerception(now = performance.now()) {
+  getPerception(now = this.world.clock.now()) {
     if (!this.perceptionSnapshot || this.perceptionSnapshot.time !== now) {
       return this.capturePerception(now);
     }
@@ -654,7 +657,7 @@ export class BotBrain {
     this.awareness = Math.max(0, this.awareness - decay * dt);
   }
 
-  getInvestigationContact(now = performance.now()) {
+  getInvestigationContact(now = this.world.clock.now()) {
     const candidates = [];
     if (this.lastSeenPlayerPos) {
       const age = Math.max(0, now - this.lastSeenPlayerPos.time);
@@ -685,7 +688,7 @@ export class BotBrain {
     return candidates[0];
   }
 
-  getAwarenessState(now = performance.now()) {
+  getAwarenessState(now = this.world.clock.now()) {
     const perception = this.getPerception(now);
     if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (perception.playerVisible || (this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 3000))) {
       return 'combat';
@@ -947,7 +950,7 @@ export class BotBrain {
 
   hasLineOfSightTo(tx, ty) {
     return this.world.losCache.hasLineOfSight(
-      this.world.grid, this.entity.gx, this.entity.gy, tx, ty, performance.now()
+      this.world.grid, this.entity.gx, this.entity.gy, tx, ty, this.world.clock.now()
     );
   }
 
@@ -990,7 +993,7 @@ export class BotBrain {
     return Math.max(0.8, Math.min(9.0, base * loudnessFactor * typeMult));
   }
 
-  hearSounds(now = performance.now()) {
+  hearSounds(now = this.world.clock.now()) {
     const soundManager = this.world.soundManager;
     const sounds = soundManager.getSoundsAt
       ? soundManager.getSoundsAt(this.entity.gx, this.entity.gy, now, {
@@ -1067,7 +1070,7 @@ export class BotBrain {
     return heard;
   }
 
-  hearSound(now = performance.now()) {
+  hearSound(now = this.world.clock.now()) {
     return this.hearSounds(now)[0] || { heard: false, interestGain: 0, awarenessGain: 0 };
   }
 
@@ -1101,7 +1104,7 @@ export class BotBrain {
   }
 
   handleRadioMessage(msg) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     switch (msg.type) {
       case RADIO_MSG_TYPE.SPOTTED_PLAYER:
         if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
@@ -1148,7 +1151,7 @@ export class BotBrain {
   }
 
   requestAllyToMove(ally) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     if (this.lastMoveRequestTime && now - this.lastMoveRequestTime < 2000) return;
     this.lastMoveRequestTime = now;
     let freePos = null;
@@ -1258,7 +1261,7 @@ export class BotBrain {
   }
 
   onEntityDeath(event, relation) {
-    const now = event?.time || performance.now();
+    const now = event?.time ?? this.world.clock.now();
     if (relation === 'friendly') {
       this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
       this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
@@ -1291,14 +1294,14 @@ export class BotBrain {
         fromGx: source.gx,
         fromGy: source.gy,
         damage,
-        time: performance.now()
+        time: this.world.clock.now()
       });
       return;
     }
     this.logEvent('damage_taken', {
       sourceId: source?.id ?? null,
       damage,
-      time: performance.now()
+      time: this.world.clock.now()
     });
     // Damage identifies that a hostile threat exists, not its exact current
     // coordinates. The source may be outside LOS or may have moved since the
@@ -1306,7 +1309,7 @@ export class BotBrain {
     this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {});
     if (this.state !== AI_STATE.COMBAT) {
       this.state = AI_STATE.COMBAT;
-      this.stateEntryTime = performance.now();
+      this.stateEntryTime = this.world.clock.now();
     }
     this.lostTargetTime = 0;
     this.isAiming = false;
@@ -1412,7 +1415,7 @@ export class BotBrain {
   }
 
   moveTo(gx, gy) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     if (now - this.lastMoveTime < this.getMoveDelay()) return false;
     if (!this.canMoveTo(gx, gy)) return false;
 
@@ -1431,7 +1434,7 @@ export class BotBrain {
   moveToward(tx, ty) {
     const pathfinder = this.world.pathfinding;
 
-    if (this.currentPath && this.pathExpiry > performance.now() && this.pathIndex < this.currentPath.length) {
+    if (this.currentPath && this.pathExpiry > this.world.clock.now() && this.pathIndex < this.currentPath.length) {
       const next = this.currentPath[this.pathIndex];
       if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
       if (this.pathIndex < this.currentPath.length) {
@@ -1551,14 +1554,14 @@ export class BotBrain {
   }
 
   findBestCover(threat = null) {
-    threat = threat || this.getInvestigationContact(performance.now());
+    threat = threat || this.getInvestigationContact(this.world.clock.now());
     if (!threat) return null;
 
     let best = null;
     let bestScore = -1;
     const R = AI_CONFIG.COVER_SEARCH_RADIUS;
     const gm = this.getGroupManager();
-    const now = performance.now();
+    const now = this.world.clock.now();
 
     for (let dy = -R; dy <= R; dy++) {
       for (let dx = -R; dx <= R; dx++) {
@@ -1610,7 +1613,7 @@ export class BotBrain {
     const preferred = this.entity.getActiveWeapon()?.preferredDistance || 8;
     const radius = Math.max(4, Math.min(7, Math.round(preferred * 0.65)));
     const gm = this.getGroupManager();
-    const now = performance.now();
+    const now = this.world.clock.now();
     let best = null;
     let bestScore = -Infinity;
 
@@ -1656,7 +1659,7 @@ export class BotBrain {
     const weapon = this.entity.getActiveWeapon();
     const preferred = weapon ? weapon.preferredDistance : 8;
     const gm = this.getGroupManager();
-    const now = performance.now();
+    const now = this.world.clock.now();
     const ctx = this.readContext();
     const avoid = ctx.recentDamageFrom ? ctx.recentDamageFrom : null;
 
@@ -2296,7 +2299,7 @@ export class BotBrain {
   isCoverInvalid() {
     if (!this.coverPosition) return true;
     if (!this.world.grid.isWalkable(this.coverPosition.gx, this.coverPosition.gy, this.entity)) return true;
-    const threat = this.getInvestigationContact(performance.now());
+    const threat = this.getInvestigationContact(this.world.clock.now());
     // Losing contact does not make an otherwise valid physical cover disappear.
     if (!threat) return false;
     return this.getDirectionalCoverValue(
@@ -2309,7 +2312,7 @@ export class BotBrain {
     if (!this.world.grid.isWalkable(this.firingPosition.gx, this.firingPosition.gy, this.entity)) return true;
     if (this.getAdjacentCoverValue(this.firingPosition.gx, this.firingPosition.gy) < 0.25) return true;
     if (!this.world.losCache.hasLineOfSight(
-      this.world.grid, this.firingPosition.gx, this.firingPosition.gy, targetGx, targetGy, performance.now()
+      this.world.grid, this.firingPosition.gx, this.firingPosition.gy, targetGx, targetGy, this.world.clock.now()
     )) return true;
     return false;
   }

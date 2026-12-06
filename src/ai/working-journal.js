@@ -2,9 +2,10 @@ const DEFAULT_MAX_ENTRIES = 12;
 const DEFAULT_TTL = 8000;
 
 
-/** Bounded short-term event memory for an NPC. Times use performance.now(). */
+/** Bounded short-term event memory for an NPC. Times use the injected clock. */
 export class WorkingJournal {
-  constructor({ maxEntries = DEFAULT_MAX_ENTRIES, ttlByType = {} } = {}) {
+  constructor({ maxEntries = DEFAULT_MAX_ENTRIES, ttlByType = {}, now = () => performance.now() } = {}) {
+    this.now = now;
     this.maxEntries = maxEntries;
     this.ttlByType = ttlByType;
     this.entries = [];
@@ -13,7 +14,7 @@ export class WorkingJournal {
   }
 
 
-  add(type, data = {}, customTtl, now = performance.now()) {
+  add(type, data = {}, customTtl, now = this.now()) {
     const ttl = customTtl ?? this.ttlByType[type] ?? DEFAULT_TTL;
     const fingerprint = this.fingerprint(type, data);
     const existing = this.entries.find((entry) => entry.fingerprint === fingerprint);
@@ -57,21 +58,21 @@ export class WorkingJournal {
     return 1;
   }
 
-  prune(now = performance.now()) {
+  prune(now = this.now()) {
     this.entries = this.entries.filter((entry) => now - entry.time < entry.ttl);
     this.lastPrune = now;
     return this.entries;
   }
 
-  recent(type, ageMs, now = performance.now()) {
+  recent(type, ageMs, now = this.now()) {
     return this.prune(now).filter((entry) => (!type || entry.type === type) && now - entry.time < ageMs);
   }
 
-  serialize(now = performance.now(), limit = 8) {
+  serialize(now = this.now(), limit = 8) {
     return this.entries.slice(-limit).map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
   }
 
-  restore(data, now = performance.now()) {
+  restore(data, now = this.now()) {
     if (!Array.isArray(data)) return;
     this.entries = data.map((entry) => {
       const restored = { ...entry, time: entry.ageMs !== undefined ? now - Math.max(0, entry.ageMs) : entry.time };

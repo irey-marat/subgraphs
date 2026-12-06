@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         gwars.io -- subgraphs
+// @name         subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-12-03
-// @description  Subgraphs/Недографы. Игра, основанная на gwars.io
+// @version      2026-12-06
+// @description  Subgraphs/Недографы
 // @match        https://www.gwars.io/help/
 // @grant        none
 // @run-at       document-end
@@ -1110,7 +1110,7 @@
         ttl,
         data,
         state: POI_STATE.ACTIVE,
-        createdAt: performance.now()
+        createdAt: this.world.clock.now()
       };
       this.pois.set(id, poi);
       return poi;
@@ -1128,7 +1128,7 @@
       });
     }
     createAlert({ sectorId, gx, gy }) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       for (const poi of this.pois.values()) {
         if (poi.type !== POI_TYPE.ALERT) continue;
         if (poi.state !== POI_STATE.ACTIVE) continue;
@@ -1180,14 +1180,31 @@
         if (poi.state !== POI_STATE.ACTIVE) this.pois.delete(id);
       }
     }
-    serialize() {
-      const out = [];
-      for (const poi of this.pois.values()) out.push(poi);
-      return out;
+    serializeList(pois, now = this.world.clock.now()) {
+      return Array.from(pois || [], (poi) => {
+        const { createdAt, ...data } = poi;
+        return { ...data, ageMs: Math.max(0, now - createdAt) };
+      });
     }
-    deserialize(arr) {
+    serialize(now = this.world.clock.now()) {
+      return this.serializeList(this.pois.values(), now);
+    }
+    deserializeList(arr, now = this.world.clock.now()) {
+      return (arr || []).flatMap((saved) => {
+        if (!saved?.id) return [];
+        const { ageMs, ...poi } = saved;
+        let age;
+        if (Number.isFinite(ageMs)) age = Math.max(0, ageMs);
+        else if (Number.isFinite(poi.createdAt) && poi.createdAt <= now) age = Math.max(0, now - poi.createdAt);
+        else age = poi.ttl === null || poi.ttl === void 0 ? 0 : Math.max(0, poi.ttl) + 1;
+        const numericId = Number(String(poi.id).replace(/^poi_/, ""));
+        if (Number.isFinite(numericId)) this.nextId = Math.max(this.nextId, numericId + 1);
+        return [{ ...poi, createdAt: now - age }];
+      });
+    }
+    deserialize(arr, now = this.world.clock.now()) {
       this.pois.clear();
-      for (const poi of arr || []) this.pois.set(poi.id, poi);
+      for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);
     }
   }
   const BOT_PROFILES = {
@@ -1321,7 +1338,7 @@
         type,
         source,
         sourceId: source?.id ?? null,
-        time: performance.now()
+        time: this.world.clock.now()
       };
       this.soundEvents.push(event);
       return event.id;
@@ -1358,7 +1375,7 @@
     getSoundAt(targetGx, targetGy, now, options = {}) {
       return this.getSoundsAt(targetGx, targetGy, now, options)[0] || null;
     }
-    getActiveSounds(now = performance.now()) {
+    getActiveSounds(now = this.world.clock.now()) {
       this.soundEvents = this.soundEvents.filter((s) => now - s.time < 500);
       return this.soundEvents.slice();
     }
@@ -1367,13 +1384,23 @@
     }
   }
   class TaskQueue {
-    constructor() {
+    constructor(clock = null) {
+      this.clock = clock;
       this.tasks = [];
+      this.nextId = 1;
     }
     schedule(delayMs, fn) {
-      this.tasks.push({ time: performance.now() + delayMs, fn });
+      const id = this.nextId++;
+      const now = this.clock ? this.clock.now() : performance.now();
+      this.tasks.push({ id, time: now + Math.max(0, Number(delayMs) || 0), fn });
+      return id;
     }
-    update(now) {
+    cancel(id) {
+      const before = this.tasks.length;
+      this.tasks = this.tasks.filter((task) => task.id !== id);
+      return this.tasks.length !== before;
+    }
+    update(now = this.clock ? this.clock.now() : performance.now()) {
       if (this.tasks.length === 0) return;
       const ready = [];
       const pending = [];
@@ -1392,6 +1419,48 @@
     }
     clear() {
       this.tasks = [];
+    }
+  }
+  class SimulationClock {
+    constructor({ maxDeltaMs = 100 } = {}) {
+      this.time = 0;
+      this.lastRealTime = null;
+      this.running = false;
+      this.maxDeltaMs = Number.isFinite(maxDeltaMs) ? Math.max(0, maxDeltaMs) : 100;
+    }
+    now() {
+      return this.time;
+    }
+    advance(realNow) {
+      if (!this.running) return 0;
+      if (!Number.isFinite(realNow)) return 0;
+      if (this.lastRealTime === null) {
+        this.lastRealTime = realNow;
+        return 0;
+      }
+      const previousRealTime = this.lastRealTime;
+      const elapsed = Math.max(0, realNow - previousRealTime);
+      this.lastRealTime = Math.max(previousRealTime, realNow);
+      const delta = Math.min(elapsed, this.maxDeltaMs);
+      this.time += delta;
+      return delta;
+    }
+    pause(_realNow = null) {
+      if (!this.running) return false;
+      this.running = false;
+      this.lastRealTime = null;
+      return true;
+    }
+    resume(realNow) {
+      if (this.running) return false;
+      this.running = true;
+      this.lastRealTime = Number.isFinite(realNow) ? realNow : null;
+      return true;
+    }
+    reset(time = 0) {
+      this.time = Math.max(0, Number(time) || 0);
+      this.lastRealTime = null;
+      this.running = false;
     }
   }
   class EventBus {
@@ -1583,13 +1652,13 @@
   }
   let nextRadioId = 1;
   class RadioMessage {
-    constructor(type, sender, data, target = null) {
+    constructor(type, sender, data, target = null, time = 0) {
       this.id = nextRadioId++;
       this.type = type;
       this.sender = sender;
       this.target = target;
       this.data = data;
-      this.time = performance.now();
+      this.time = time;
     }
   }
   class RadioManager {
@@ -1597,7 +1666,7 @@
       this.world = world;
     }
     send(senderBrain, type, data, targetBot = null) {
-      const msg = new RadioMessage(type, senderBrain.entity, data, targetBot);
+      const msg = new RadioMessage(type, senderBrain.entity, data, targetBot, this.world.clock.now());
       senderBrain.lastRadioMessage = type;
       senderBrain.lastRadioMessageTime = msg.time;
       this.world.eventBus.emit("bot:radio", {
@@ -1624,7 +1693,7 @@
       this.groups = /* @__PURE__ */ new Map();
       this.botToGroup = /* @__PURE__ */ new Map();
       this.nextGroupId = 1;
-      this.lastUpdate = 0;
+      this.lastUpdate = -Infinity;
       this.unsubscribeDeath = this.world.eventBus?.on("entity:died", (event) => this.handleEntityDeath(event)) || null;
     }
     updateGroups(now) {
@@ -1731,7 +1800,7 @@
     handleEntityDeath(event) {
       if (!event?.entity) return;
       const deceased = event.entity;
-      const now = event.time || performance.now();
+      const now = event.time ?? this.world.clock.now();
       const oldGroup = this.getGroupForBot(deceased);
       const oldGroupId = oldGroup?.id || null;
       if (oldGroup) {
@@ -1863,11 +1932,11 @@
       if (pos.conf !== void 0 && pos.conf < GROUP_CONFIG.SHARED_LAST_SEEN_CONF_THRESHOLD) return;
       const current = group.sharedLastKnown;
       if (!current) {
-        group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time || performance.now(), conf: pos.conf || 0.85 };
+        group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time ?? this.world.clock.now(), conf: pos.conf || 0.85 };
         return;
       }
-      if ((pos.time || 0) > current.time) {
-        group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time || performance.now(), conf: pos.conf || 0.85 };
+      if ((pos.time ?? 0) > current.time) {
+        group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time ?? this.world.clock.now(), conf: pos.conf || 0.85 };
       }
     }
     getSharedLastKnown(bot) {
@@ -1878,7 +1947,7 @@
     logGroupAction(bot, type, data) {
       const group = this.getGroupForBot(bot);
       if (!group) return;
-      const now = performance.now();
+      const now = this.world.clock.now();
       group.actionLog.push({
         botId: bot.id,
         type,
@@ -1892,7 +1961,7 @@
     getGroupActions(bot) {
       const group = this.getGroupForBot(bot);
       if (!group) return [];
-      const now = performance.now();
+      const now = this.world.clock.now();
       return group.actionLog.filter((e) => now - e.time < GROUP_CONFIG.GROUP_ACTION_TTL);
     }
     reserve(cell, botId, now) {
@@ -1975,14 +2044,15 @@
   const DEFAULT_MAX_ENTRIES = 12;
   const DEFAULT_TTL = 8e3;
   class WorkingJournal {
-    constructor({ maxEntries = DEFAULT_MAX_ENTRIES, ttlByType = {} } = {}) {
+    constructor({ maxEntries = DEFAULT_MAX_ENTRIES, ttlByType = {}, now = () => performance.now() } = {}) {
+      this.now = now;
       this.maxEntries = maxEntries;
       this.ttlByType = ttlByType;
       this.entries = [];
       this.lastPrune = 0;
       this.nextSequence = 1;
     }
-    add(type, data = {}, customTtl, now = performance.now()) {
+    add(type, data = {}, customTtl, now = this.now()) {
       const ttl = customTtl ?? this.ttlByType[type] ?? DEFAULT_TTL;
       const fingerprint = this.fingerprint(type, data);
       const existing = this.entries.find((entry2) => entry2.fingerprint === fingerprint);
@@ -2018,18 +2088,18 @@
       if (type === "ally_action" || type === "path_planned" || type === "intent_changed") return 2;
       return 1;
     }
-    prune(now = performance.now()) {
+    prune(now = this.now()) {
       this.entries = this.entries.filter((entry) => now - entry.time < entry.ttl);
       this.lastPrune = now;
       return this.entries;
     }
-    recent(type, ageMs, now = performance.now()) {
+    recent(type, ageMs, now = this.now()) {
       return this.prune(now).filter((entry) => (!type || entry.type === type) && now - entry.time < ageMs);
     }
-    serialize(now = performance.now(), limit = 8) {
+    serialize(now = this.now(), limit = 8) {
       return this.entries.slice(-limit).map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
     }
-    restore(data, now = performance.now()) {
+    restore(data, now = this.now()) {
       if (!Array.isArray(data)) return;
       this.entries = data.map((entry) => {
         const restored = { ...entry, time: entry.ageMs !== void 0 ? now - Math.max(0, entry.ageMs) : entry.time };
@@ -2043,23 +2113,24 @@
     }
   }
   class PersistentGoal {
-    constructor(initial = { type: "patrol" }) {
-      this.active = initial ? { ...initial, startedAt: initial.startedAt || performance.now() } : null;
+    constructor(initial = { type: "patrol" }, now = () => performance.now()) {
+      this.now = now;
+      this.active = initial ? { ...initial, startedAt: initial.startedAt ?? this.now() } : null;
       this.suspended = null;
     }
-    set(goal, now = performance.now()) {
+    set(goal, now = this.now()) {
       if (!goal || !goal.type) return false;
       this.active = { ...goal, startedAt: now };
       this.suspended = null;
       return true;
     }
-    suspend(reason, now = performance.now()) {
+    suspend(reason, now = this.now()) {
       if (!this.active) return false;
       this.suspended = { goal: this.active, reason, suspendedAt: now };
       this.active = null;
       return true;
     }
-    resume(now = performance.now()) {
+    resume(now = this.now()) {
       if (!this.suspended) return false;
       this.active = { ...this.suspended.goal, resumedAt: now };
       this.suspended = null;
@@ -2069,7 +2140,7 @@
       this.active = null;
       this.suspended = null;
     }
-    serialize(now = performance.now()) {
+    serialize(now = this.now()) {
       const serializeGoal = (goal) => {
         if (!goal) return null;
         const result = { ...goal };
@@ -2085,7 +2156,7 @@
       const suspended = this.suspended ? { ...this.suspended, suspendedAgeMs: Math.max(0, now - this.suspended.suspendedAt), goal: serializeGoal(this.suspended.goal) } : null;
       return { active, suspended };
     }
-    restore(data, now = performance.now()) {
+    restore(data, now = this.now()) {
       if (!data) return;
       const restoreGoal = (goal) => {
         if (!goal) return null;
@@ -2103,12 +2174,13 @@
   const DEFAULT_TTL_MS = 15e3;
   const MAX_IMPRINTS = 2;
   class CombatImprint {
-    constructor({ ttlMs = DEFAULT_TTL_MS, maxEntries = MAX_IMPRINTS } = {}) {
+    constructor({ ttlMs = DEFAULT_TTL_MS, maxEntries = MAX_IMPRINTS, now = () => performance.now() } = {}) {
+      this.now = now;
       this.ttlMs = ttlMs;
       this.maxEntries = maxEntries;
       this.entries = [];
     }
-    record(data, now = performance.now()) {
+    record(data, now = this.now()) {
       if (!data || !Number.isFinite(data.gx) || !Number.isFinite(data.gy)) return null;
       const entry = { ...data, time: now, expiresAt: now + this.ttlMs };
       this.entries = this.entries.filter((old) => old.sectorId !== entry.sectorId || Math.max(Math.abs(old.gx - entry.gx), Math.abs(old.gy - entry.gy)) > 2);
@@ -2116,21 +2188,21 @@
       if (this.entries.length > this.maxEntries) this.entries.splice(0, this.entries.length - this.maxEntries);
       return entry;
     }
-    recent(now = performance.now()) {
+    recent(now = this.now()) {
       this.entries = this.entries.filter((entry) => entry.expiresAt > now);
       return this.entries;
     }
-    shouldAvoid(gx, gy, now = performance.now(), radius = 3, sectorId = void 0) {
+    shouldAvoid(gx, gy, now = this.now(), radius = 3, sectorId = void 0) {
       return this.recent(now).some((entry) => (sectorId === void 0 || entry.sectorId === sectorId) && Math.max(Math.abs(entry.gx - gx), Math.abs(entry.gy - gy)) <= radius);
     }
-    serialize(now = performance.now()) {
+    serialize(now = this.now()) {
       return this.recent(now).map(({ time, expiresAt, ...entry }) => ({
         ...entry,
         ageMs: Math.max(0, now - time),
         remainingMs: Math.max(0, expiresAt - now)
       }));
     }
-    restore(data, now = performance.now()) {
+    restore(data, now = this.now()) {
       if (!Array.isArray(data)) return;
       this.entries = data.map((entry) => ({
         ...entry,
@@ -2167,6 +2239,7 @@
     other: 1.2
   };
   const MEMORY_LOG_MAX = 12;
+  const NEVER = -1e12;
   const MEMORY_TTL = {
     intent_changed: 12e3,
     intent_started: 12e3,
@@ -2196,16 +2269,16 @@
         enduranceSkill: 0.5
       };
       this.state = AI_STATE.PATROL;
-      this.stateEntryTime = performance.now();
+      this.stateEntryTime = this.world.clock.now();
       this.currentIntent = INTENT.PATROL;
       this.intentExpiry = 0;
       this.intentStartTime = 0;
       this.intentTarget = null;
       this.lastIntentChange = 0;
       this.awareness = 0;
-      this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL });
-      this.goal = new PersistentGoal({ type: "patrol" });
-      this.combatImprint = new CombatImprint();
+      this.journal = new WorkingJournal({ maxEntries: MEMORY_LOG_MAX, ttlByType: MEMORY_TTL, now: () => this.world.clock.now() });
+      this.goal = new PersistentGoal({ type: "patrol" }, () => this.world.clock.now());
+      this.combatImprint = new CombatImprint({ now: () => this.world.clock.now() });
       this.lastCombatPosition = null;
       Object.defineProperty(this, "memoryLog", {
         configurable: true,
@@ -2231,27 +2304,27 @@
       this.searchPhase = null;
       this.searchPhaseStart = 0;
       this.interest = 0;
-      this.lastInterestDecay = performance.now();
+      this.lastInterestDecay = this.world.clock.now();
       this.lastAwarenessDecay = this.lastInterestDecay;
       this.heardSoundIds = /* @__PURE__ */ new Set();
       this.perceptionSnapshot = null;
-      this.lastThinkTime = 0;
-      this.lastMoveTime = 0;
-      this.lastStrafeTime = 0;
-      this.lastShotTime = 0;
-      this.lastBurstEndTime = 0;
-      this.lastGrenadeTime = 0;
-      this.lastMedkitTime = 0;
+      this.lastThinkTime = NEVER;
+      this.lastMoveTime = NEVER;
+      this.lastStrafeTime = NEVER;
+      this.lastShotTime = NEVER;
+      this.lastBurstEndTime = NEVER;
+      this.lastGrenadeTime = NEVER;
+      this.lastMedkitTime = NEVER;
       this.holdFireUntil = 0;
-      this.lastSuppressiveFireTime = 0;
+      this.lastSuppressiveFireTime = NEVER;
       this.suppressiveAimStartTime = 0;
       this.isAiming = false;
       this.aimStartTime = 0;
       this.tempMoveTarget = null;
       this.tempMoveExpiry = 0;
       this.pendingMoveRequest = null;
-      this.lastMoveRequestTime = 0;
-      this.lastSentSpottedTime = 0;
+      this.lastMoveRequestTime = NEVER;
+      this.lastSentSpottedTime = NEVER;
       this.lastPublishedAllyAction = null;
       this.lastSentPlayerPos = null;
       this.lastReceivedMsgIds = /* @__PURE__ */ new Set();
@@ -2269,7 +2342,7 @@
       this.generatePatrolRoute();
     }
     logEvent(type, data, customTtl) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       this.journal.add(type, data || {}, customTtl, now);
     }
     pruneMemoryLog(now) {
@@ -2326,7 +2399,7 @@
         this.goal.set({ type: "patrol", sectorId: this.world.currentSectorId }, now);
       }
     }
-    setPersistentGoalStage(stage, now = performance.now()) {
+    setPersistentGoalStage(stage, now = this.world.clock.now()) {
       const goal = this.goal?.active;
       if (!goal || goal.type !== "investigate" || goal.stage === stage) return;
       const previous = goal.stage || null;
@@ -2334,7 +2407,7 @@
       this.logEvent("goal_progress", { goal: goal.type, from: previous, to: stage });
     }
     publishAllyAction(type, data) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       const previous = this.lastPublishedAllyAction;
       const sameType = previous && previous.type === type;
       const sameData = previous && JSON.stringify(previous.data) === JSON.stringify(data || {});
@@ -2347,7 +2420,7 @@
       if (gm) gm.logGroupAction(this.entity, type, data);
     }
     readContext() {
-      const now = performance.now();
+      const now = this.world.clock.now();
       this.pruneMemoryLog(now);
       const ctx = {
         intentChangesRecent: 0,
@@ -2396,8 +2469,8 @@
       return ctx;
     }
     serializeState() {
-      const now = performance.now();
-      const ageOf = (time) => time ? Math.max(0, now - time) : null;
+      const now = this.world.clock.now();
+      const ageOf = (time) => Number.isFinite(time) ? Math.max(0, now - time) : null;
       return {
         state: this.state,
         currentIntent: this.currentIntent,
@@ -2446,8 +2519,9 @@
     }
     deserializeState(data) {
       if (!data) return;
-      const now = performance.now();
+      const now = this.world.clock.now();
       const restoreAge = (age) => age === null || age === void 0 ? 0 : now - Math.max(0, age);
+      const restoreEventAge = (age) => age === null || age === void 0 ? NEVER : now - Math.max(0, age);
       const restoreLegacyTimestamp = (time) => time === void 0 || time === null || time > now ? 0 : time;
       if (data.state) this.state = data.state;
       if (data.currentIntent) this.currentIntent = data.currentIntent;
@@ -2493,14 +2567,14 @@
         this.patrolRoute = data.patrolRoute;
       }
       if (data.patrolIndex !== void 0) this.patrolIndex = data.patrolIndex;
-      if (data.lastShotAgeMs !== void 0) this.lastShotTime = restoreAge(data.lastShotAgeMs);
-      else if (data.lastShotTime !== void 0) this.lastShotTime = restoreLegacyTimestamp(data.lastShotTime);
-      if (data.lastBurstEndAgeMs !== void 0) this.lastBurstEndTime = restoreAge(data.lastBurstEndAgeMs);
-      else if (data.lastBurstEndTime !== void 0) this.lastBurstEndTime = restoreLegacyTimestamp(data.lastBurstEndTime);
-      if (data.lastGrenadeAgeMs !== void 0) this.lastGrenadeTime = restoreAge(data.lastGrenadeAgeMs);
-      else if (data.lastGrenadeTime !== void 0) this.lastGrenadeTime = restoreLegacyTimestamp(data.lastGrenadeTime);
-      if (data.lastMedkitAgeMs !== void 0) this.lastMedkitTime = restoreAge(data.lastMedkitAgeMs);
-      else if (data.lastMedkitTime !== void 0) this.lastMedkitTime = restoreLegacyTimestamp(data.lastMedkitTime);
+      if (data.lastShotAgeMs !== void 0) this.lastShotTime = restoreEventAge(data.lastShotAgeMs);
+      else if (data.lastShotTime !== void 0) this.lastShotTime = data.lastShotTime > 0 ? restoreLegacyTimestamp(data.lastShotTime) : NEVER;
+      if (data.lastBurstEndAgeMs !== void 0) this.lastBurstEndTime = restoreEventAge(data.lastBurstEndAgeMs);
+      else if (data.lastBurstEndTime !== void 0) this.lastBurstEndTime = data.lastBurstEndTime > 0 ? restoreLegacyTimestamp(data.lastBurstEndTime) : NEVER;
+      if (data.lastGrenadeAgeMs !== void 0) this.lastGrenadeTime = restoreEventAge(data.lastGrenadeAgeMs);
+      else if (data.lastGrenadeTime !== void 0) this.lastGrenadeTime = data.lastGrenadeTime > 0 ? restoreLegacyTimestamp(data.lastGrenadeTime) : NEVER;
+      if (data.lastMedkitAgeMs !== void 0) this.lastMedkitTime = restoreEventAge(data.lastMedkitAgeMs);
+      else if (data.lastMedkitTime !== void 0) this.lastMedkitTime = data.lastMedkitTime > 0 ? restoreLegacyTimestamp(data.lastMedkitTime) : NEVER;
       if (Array.isArray(data.memoryLog)) {
         const normalizedMemory = data.memoryLog.map((entry) => {
           if (entry.ageMs !== void 0) return entry;
@@ -2536,13 +2610,13 @@
       return delay;
     }
     forceThink() {
-      this.lastThinkTime = 0;
+      this.lastThinkTime = NEVER;
     }
     computePathExpiry(pathLength) {
       if (!pathLength || pathLength < SHORT_PATH_CELLS) {
-        return performance.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
+        return this.world.clock.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
       }
-      return performance.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
+      return this.world.clock.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
     }
     getGroupManager() {
       return this.world.groupManager || null;
@@ -2623,7 +2697,7 @@
       };
       return this.perceptionSnapshot;
     }
-    getPerception(now = performance.now()) {
+    getPerception(now = this.world.clock.now()) {
       if (!this.perceptionSnapshot || this.perceptionSnapshot.time !== now) {
         return this.capturePerception(now);
       }
@@ -2691,7 +2765,7 @@
       this.lastAwarenessDecay = now;
       this.awareness = Math.max(0, this.awareness - decay * dt);
     }
-    getInvestigationContact(now = performance.now()) {
+    getInvestigationContact(now = this.world.clock.now()) {
       const candidates = [];
       if (this.lastSeenPlayerPos) {
         const age = Math.max(0, now - this.lastSeenPlayerPos.time);
@@ -2721,7 +2795,7 @@
       candidates.sort((a, b) => b.score - a.score || b.time - a.time);
       return candidates[0];
     }
-    getAwarenessState(now = performance.now()) {
+    getAwarenessState(now = this.world.clock.now()) {
       const perception = this.getPerception(now);
       if (this.awareness >= AWARENESS_COMBAT_THRESHOLD && (perception.playerVisible || this.lastSeenPlayerPos && now - this.lastSeenPlayerPos.time < 3e3)) {
         return "combat";
@@ -2950,7 +3024,7 @@
         this.entity.gy,
         tx,
         ty,
-        performance.now()
+        this.world.clock.now()
       );
     }
     getDetectionChance() {
@@ -2985,7 +3059,7 @@
       const loudnessFactor = 1.4 - loudness * 0.9;
       return Math.max(0.8, Math.min(9, base * loudnessFactor * typeMult));
     }
-    hearSounds(now = performance.now()) {
+    hearSounds(now = this.world.clock.now()) {
       const soundManager = this.world.soundManager;
       const sounds = soundManager.getSoundsAt ? soundManager.getSoundsAt(this.entity.gx, this.entity.gy, now, {
         excludeSource: this.entity,
@@ -3049,7 +3123,7 @@
       }
       return heard;
     }
-    hearSound(now = performance.now()) {
+    hearSound(now = this.world.clock.now()) {
       return this.hearSounds(now)[0] || { heard: false, interestGain: 0, awarenessGain: 0 };
     }
     sendRadioMessage(type, data, targetBot = null) {
@@ -3079,7 +3153,7 @@
       }
     }
     handleRadioMessage(msg) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       switch (msg.type) {
         case RADIO_MSG_TYPE.SPOTTED_PLAYER:
           if (!this.lastRadioContact || msg.time > this.lastRadioContact.time) {
@@ -3122,7 +3196,7 @@
       }
     }
     requestAllyToMove(ally) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       if (this.lastMoveRequestTime && now - this.lastMoveRequestTime < 2e3) return;
       this.lastMoveRequestTime = now;
       let freePos = null;
@@ -3221,7 +3295,7 @@
       return dist <= radius;
     }
     onEntityDeath(event, relation) {
-      const now = event?.time || performance.now();
+      const now = event?.time ?? this.world.clock.now();
       if (relation === "friendly") {
         this.interest = Math.min(100, this.interest + INTEREST_FACTORS.ALLY_INFO);
         this.awareness = Math.min(AWARENESS_MAX, this.awareness + 12);
@@ -3260,19 +3334,19 @@
           fromGx: source.gx,
           fromGy: source.gy,
           damage,
-          time: performance.now()
+          time: this.world.clock.now()
         });
         return;
       }
       this.logEvent("damage_taken", {
         sourceId: source?.id ?? null,
         damage,
-        time: performance.now()
+        time: this.world.clock.now()
       });
       this.sendRadioMessage(RADIO_MSG_TYPE.UNDER_FIRE, {});
       if (this.state !== AI_STATE.COMBAT) {
         this.state = AI_STATE.COMBAT;
-        this.stateEntryTime = performance.now();
+        this.stateEntryTime = this.world.clock.now();
       }
       this.lostTargetTime = 0;
       this.isAiming = false;
@@ -3370,7 +3444,7 @@
       return true;
     }
     moveTo(gx, gy) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       if (now - this.lastMoveTime < this.getMoveDelay()) return false;
       if (!this.canMoveTo(gx, gy)) return false;
       const dx = Math.sign(gx - this.entity.gx);
@@ -3386,7 +3460,7 @@
     }
     moveToward(tx, ty) {
       const pathfinder = this.world.pathfinding;
-      if (this.currentPath && this.pathExpiry > performance.now() && this.pathIndex < this.currentPath.length) {
+      if (this.currentPath && this.pathExpiry > this.world.clock.now() && this.pathIndex < this.currentPath.length) {
         const next = this.currentPath[this.pathIndex];
         if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
         if (this.pathIndex < this.currentPath.length) {
@@ -3494,13 +3568,13 @@
       return cover;
     }
     findBestCover(threat = null) {
-      threat = threat || this.getInvestigationContact(performance.now());
+      threat = threat || this.getInvestigationContact(this.world.clock.now());
       if (!threat) return null;
       let best = null;
       let bestScore = -1;
       const R = AI_CONFIG.COVER_SEARCH_RADIUS;
       const gm = this.getGroupManager();
-      const now = performance.now();
+      const now = this.world.clock.now();
       for (let dy = -R; dy <= R; dy++) {
         for (let dx = -R; dx <= R; dx++) {
           const gx = this.entity.gx + dx;
@@ -3545,7 +3619,7 @@
       const preferred = this.entity.getActiveWeapon()?.preferredDistance || 8;
       const radius = Math.max(4, Math.min(7, Math.round(preferred * 0.65)));
       const gm = this.getGroupManager();
-      const now = performance.now();
+      const now = this.world.clock.now();
       let best = null;
       let bestScore = -Infinity;
       for (let step = -2; step <= 2; step++) {
@@ -3590,7 +3664,7 @@
       const weapon = this.entity.getActiveWeapon();
       const preferred = weapon ? weapon.preferredDistance : 8;
       const gm = this.getGroupManager();
-      const now = performance.now();
+      const now = this.world.clock.now();
       const ctx = this.readContext();
       const avoid = ctx.recentDamageFrom ? ctx.recentDamageFrom : null;
       for (let dy = -R; dy <= R; dy++) {
@@ -4165,7 +4239,7 @@
     isCoverInvalid() {
       if (!this.coverPosition) return true;
       if (!this.world.grid.isWalkable(this.coverPosition.gx, this.coverPosition.gy, this.entity)) return true;
-      const threat = this.getInvestigationContact(performance.now());
+      const threat = this.getInvestigationContact(this.world.clock.now());
       if (!threat) return false;
       return this.getDirectionalCoverValue(
         this.coverPosition.gx,
@@ -4184,7 +4258,7 @@
         this.firingPosition.gy,
         targetGx,
         targetGy,
-        performance.now()
+        this.world.clock.now()
       )) return true;
       return false;
     }
@@ -4533,7 +4607,7 @@
       this.spriteElement = null;
       this.hpBarElement = null;
       this.facingAngle = 0;
-      this.lastTurnTime = performance.now();
+      this.lastTurnTime = this.world.clock.now();
       this.lastMoveOrTurn = this.lastTurnTime;
       this.activeWeaponSlot = "primary";
       this.currentWeaponId = null;
@@ -4542,7 +4616,7 @@
       this.isReloading = false;
       this.reloadEndTime = 0;
       this.reloadToken = 0;
-      this.lastShotTime = 0;
+      this.lastShotTime = -1e12;
       this.recoil = 0;
       this.suppression = 0;
       this.currentBurstId = null;
@@ -4601,7 +4675,7 @@
     }
     faceMovementDirection(movementDurationMs = 150) {
       if (this.moveDirection.dx !== 0 || this.moveDirection.dy !== 0) {
-        const now = performance.now();
+        const now = this.world.clock.now();
         this.facingAngle = Math.atan2(this.moveDirection.dy, this.moveDirection.dx);
         this.lastMoveOrTurn = now;
         this.movementUntil = Math.max(this.movementUntil || 0, now + Math.max(0, movementDurationMs));
@@ -4616,10 +4690,11 @@
       angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
       if (Math.abs(angleDelta) > 0.015) {
         this.facingAngle = targetAngle;
-        this.lastMoveOrTurn = performance.now();
+        this.lastMoveOrTurn = this.world.clock.now();
       }
     }
-    smoothFaceTarget(targetGx, targetGy, now) {
+    smoothFaceTarget(targetGx, targetGy, _now) {
+      const now = this.world.clock.now();
       const dx = targetGx - this.gx;
       const dy = targetGy - this.gy;
       if (dx === 0 && dy === 0) return;
@@ -4644,7 +4719,7 @@
       }
     }
     calculateAccuracy(weapon) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       let acc = weapon.accuracy;
       acc *= 1 - this.suppression * 0.5;
       const isMoving = this.isMoving || now < (this.movementUntil || 0);
@@ -4662,7 +4737,7 @@
     shoot(targetGx, targetGy, options = {}) {
       const weapon = this.getActiveWeapon();
       if (!weapon) return false;
-      const now = performance.now();
+      const now = this.world.clock.now();
       if (this.isReloading) return false;
       if (now - this.lastShotTime < weapon.fireRate) return false;
       if (this.currentAmmo <= 0) {
@@ -4698,7 +4773,7 @@
       const weaponId = this.currentWeaponId;
       const finishBurst = () => {
         self.currentBurstId = null;
-        if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = performance.now();
+        if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = self.world.clock.now();
       };
       const fireNext = () => {
         if (self.currentBurstId !== burstId) return;
@@ -4711,7 +4786,7 @@
           self.reload();
           return;
         }
-        const now = performance.now();
+        const now = self.world.clock.now();
         if (typeof options.shouldContinueBurst === "function" && !options.shouldContinueBurst({ targetGx, targetGy, weapon, now, fired })) {
           finishBurst();
           return;
@@ -4740,7 +4815,7 @@
         this.reload();
         return false;
       }
-      const now = performance.now();
+      const now = this.world.clock.now();
       const finalAccuracy = this.calculateAccuracy(weapon);
       this.lastShotTime = now;
       if (this.botBrain) this.botBrain.lastShotTime = now;
@@ -4793,7 +4868,7 @@
       return true;
     }
     throwGrenade(targetGx, targetGy, itemId) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       if (now - this.lastShotTime < 500) return false;
       if (!targetGx && targetGx !== 0) return false;
       if (!targetGy && targetGy !== 0) return false;
@@ -4836,7 +4911,7 @@
       if (this.currentAmmo === weapon.magazineSize) return;
       this.currentBurstId = null;
       this.isReloading = true;
-      this.reloadEndTime = performance.now() + weapon.reloadTime;
+      this.reloadEndTime = this.world.clock.now() + weapon.reloadTime;
       const self = this;
       const weaponId = this.currentWeaponId;
       const token = ++this.reloadToken;
@@ -4849,7 +4924,7 @@
       });
     }
     updateRecovery(dt) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       const weapon = this.getActiveWeapon();
       if (this.recoil > 0) {
         if (weapon) {
@@ -4952,7 +5027,7 @@
         this.isRocket = false;
         this.startGx = Math.floor(startGx);
         this.startGy = Math.floor(startGy);
-        this.createdAt = performance.now();
+        this.createdAt = world.clock.now();
         this.alive = true;
         this.element = null;
         this.visualHeightPx = 0;
@@ -4973,7 +5048,7 @@
       this.isRocket = !!ammo.isRocket;
       this.startGx = Math.floor(startGx);
       this.startGy = Math.floor(startGy);
-      this.createdAt = performance.now();
+      this.createdAt = world.clock.now();
       this.alive = true;
       this.element = null;
       this.visualHeightPx = 0;
@@ -5087,7 +5162,7 @@
     }
     updateGrenade(dt) {
       const g = this.grenade;
-      const now = performance.now();
+      const now = this.world.clock.now();
       const elapsed = now - g.throwTime;
       if (elapsed >= g.fuseTime) {
         this.grenadeExplode();
@@ -5108,8 +5183,7 @@
           explosiveMass_g: 300,
           radiusCells: 2,
           shrapnelCount: 6,
-          shrapnelRange: 3,
-          owner: this.owner
+          shrapnelRange: 3
         });
       } else if (itemId === "grenade_smoke") {
         this.world.createSmokeCloud({
@@ -5117,8 +5191,7 @@
           gx: Math.floor(g.targetGx),
           gy: Math.floor(g.targetGy),
           radius: 3,
-          duration: 5e3,
-          owner: this.owner
+          duration: 5e3
         });
       }
     }
@@ -5387,12 +5460,13 @@
   const GRENADE_THROW_RANGE = 5;
   const SAVE_VERSION$1 = 2;
   class World {
-    constructor(db, assets) {
+    constructor(db, assets, clock = new SimulationClock()) {
       this.db = db;
       this.assets = assets;
+      this.clock = clock;
       this.game = null;
       this.eventBus = new EventBus();
-      this.taskQueue = new TaskQueue();
+      this.taskQueue = new TaskQueue(this.clock);
       this.entities = /* @__PURE__ */ new Map();
       this.projectiles = [];
       this.smokeClouds = [];
@@ -5666,20 +5740,19 @@
       if (this.currentSectorId !== SAFE_ZONE.sectorId) return false;
       return Math.max(Math.abs(gx - SAFE_ZONE.gx), Math.abs(gy - SAFE_ZONE.gy)) <= SAFE_ZONE.radius;
     }
-    createSmokeCloud({ sectorId, gx, gy, radius, duration, owner }) {
+    createSmokeCloud({ sectorId, gx, gy, radius, duration }) {
       this.smokeClouds.push({
         sectorId,
         gx,
         gy,
         radius,
         duration,
-        owner,
-        createdAt: performance.now()
+        createdAt: this.clock.now()
       });
       this.eventBus.emit("fx:smoke", { gx, gy, radius });
     }
     isSmokeAt(gx, gy) {
-      const now = performance.now();
+      const now = this.clock.now();
       for (const smoke of this.smokeClouds) {
         if (smoke.sectorId !== this.currentSectorId) continue;
         if (now - smoke.createdAt > smoke.duration) continue;
@@ -5718,7 +5791,7 @@
     checkHit(gx, gy, owner) {
       if (owner !== this.player) {
         if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
-          const playerIsInvulnerable = this.player.invulnerableUntil > performance.now();
+          const playerIsInvulnerable = this.player.invulnerableUntil > this.clock.now();
           if (!playerIsInvulnerable) return this.player;
         }
       }
@@ -5790,7 +5863,7 @@
           source: deathInfo.source || null,
           damage: deathInfo.damage ?? null,
           zone: deathInfo.zone || null,
-          time: performance.now()
+          time: this.clock.now()
         });
       }
       this.entities.delete(entity.id);
@@ -5803,7 +5876,7 @@
     }
     cancelPendingRespawn() {
       if (this.respawnTimer !== null) {
-        clearTimeout(this.respawnTimer);
+        this.taskQueue.cancel(this.respawnTimer);
         this.respawnTimer = null;
       }
       this.respawnGeneration = (this.respawnGeneration || 0) + 1;
@@ -5814,11 +5887,11 @@
       this.eventBus.emit("belt:selection", null);
       this.eventBus.emit("player:died");
       const generation = this.cancelPendingRespawn();
-      this.respawnTimer = setTimeout(() => {
+      this.respawnTimer = this.taskQueue.schedule(3e3, () => {
         if (generation !== this.respawnGeneration) return;
         this.respawnTimer = null;
         this.respawnPlayer(generation);
-      }, 3e3);
+      });
     }
     async respawnPlayer(generation = this.respawnGeneration) {
       if (generation !== this.respawnGeneration || !this.player) return;
@@ -5840,7 +5913,7 @@
       player.currentBurstId = null;
       player.gx = SAFE_ZONE.gx;
       player.gy = SAFE_ZONE.gy;
-      player.invulnerableUntil = performance.now() + 1500;
+      player.invulnerableUntil = this.clock.now() + 1500;
       this.selectedBeltSlot = null;
       this.eventBus.emit("belt:selection", null);
       this.entities.set(player.id, player);
@@ -5855,7 +5928,7 @@
       for (const bot of this.entities.values()) {
         if (bot.isPlayer || !bot.botBrain) continue;
         bot.botBrain.state = "patrol";
-        bot.botBrain.stateEntryTime = performance.now();
+        bot.botBrain.stateEntryTime = this.clock.now();
         bot.botBrain.currentIntent = "patrol";
         bot.botBrain.interest = 0;
         bot.botBrain.awareness = 0;
@@ -5978,11 +6051,13 @@
     }
     _enqueueSectorOperation(operation) {
       this._sectorOperationCount++;
+      this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
       const result = this._sectorOperationQueue.then(operation, operation);
       this._sectorOperationQueue = result.catch(() => {
       });
       return result.finally(() => {
         this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
+        this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
       });
     }
     whenSectorStable() {
@@ -6077,6 +6152,23 @@
       const pois = this.poiManager.getForSector(sectorId).map((p) => ({ ...p }));
       this.sectorStates.set(sectorId, { bots, pois });
     }
+    restoreSmokeClouds(savedClouds) {
+      const now = this.clock.now();
+      this.smokeClouds = (savedClouds || []).flatMap((saved) => {
+        const duration = Math.max(0, Number(saved.duration) || 0);
+        const smoke = {
+          sectorId: saved.sectorId,
+          gx: saved.gx,
+          gy: saved.gy,
+          radius: saved.radius,
+          duration
+        };
+        const remainingMs = saved.remainingMs;
+        const remaining = Number.isFinite(remainingMs) ? Math.max(0, Math.min(duration, remainingMs)) : duration;
+        if (remaining <= 0) return [];
+        return [{ ...smoke, createdAt: now - (duration - remaining) }];
+      });
+    }
     restoreSectorState(sectorId) {
       const saved = this.sectorStates.get(sectorId);
       if (!saved) return;
@@ -6118,6 +6210,7 @@
       }
     }
     update(dt, now) {
+      if (this._sectorOperationCount > 0 || this._transitionPromise) return;
       if (!this.player || !this.grid.sector) return;
       this.taskQueue.update(now);
       this.poiManager.update(now);
@@ -6159,7 +6252,7 @@
         sectorStates.push({
           sectorId,
           bots: s.bots.map((b) => ({ ...b })),
-          pois: s.pois.map((p) => ({ ...p }))
+          pois: this.poiManager.serializeList(s.pois)
         });
       }
       const currentBots = [];
@@ -6180,7 +6273,7 @@
           activeWeaponSlot: e.activeWeaponSlot
         });
       }
-      const currentPois = this.poiManager.getForSector(this.currentSectorId).map((p) => ({ ...p }));
+      const currentPois = this.poiManager.serializeList(this.poiManager.getForSector(this.currentSectorId));
       const currentSectorState = {
         sectorId: this.currentSectorId,
         bots: currentBots,
@@ -6195,7 +6288,14 @@
         sectorStates,
         currentSectorState,
         allPois: this.poiManager.serialize(),
-        smokeClouds: this.smokeClouds.map((s) => ({ ...s })),
+        smokeClouds: this.smokeClouds.filter((s) => this.clock.now() - s.createdAt < s.duration).map((s) => ({
+          sectorId: s.sectorId,
+          gx: s.gx,
+          gy: s.gy,
+          radius: s.radius,
+          duration: s.duration,
+          remainingMs: Math.max(0, s.duration - (this.clock.now() - s.createdAt))
+        })),
         nextEntityId: this._nextEntityId
       };
     }
@@ -6232,17 +6332,14 @@
       if (this.player) this.entities.set(this.player.id, this.player);
       this.sectorStates.clear();
       for (const s of data.sectorStates || []) {
-        this.sectorStates.set(s.sectorId, { bots: s.bots, pois: s.pois });
+        this.sectorStates.set(s.sectorId, { bots: s.bots, pois: this.poiManager.deserializeList(s.pois) });
       }
       if (data.currentSectorState) {
         const cs = data.currentSectorState;
-        this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: cs.pois });
+        this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: this.poiManager.deserializeList(cs.pois) });
       }
       this.poiManager.deserialize(data.allPois || []);
-      this.smokeClouds = (data.smokeClouds || []).map((s) => ({
-        ...s,
-        createdAt: performance.now()
-      }));
+      this.restoreSmokeClouds(data.smokeClouds || []);
       this.restoreSectorState(this.currentSectorId);
       if (this.groupManager) {
         this.groupManager.groups.clear();
@@ -6267,14 +6364,22 @@
     }
     bind() {
       const onKeyDown = (e) => {
+        if (this.isUiTarget(e.target)) return;
+        if (!this.isGameplayAllowed()) {
+          if (this.world.game?.state === "PAUSED" && e.code === this.keyBindings.ESCAPE) {
+            this.world.ui?.menu?.toggle();
+          }
+          return;
+        }
         this.keys[e.code] = true;
         this.handleKeyDown(e);
       };
       const onKeyUp = (e) => {
         this.keys[e.code] = false;
       };
+      const onBlur = () => this.resetPressedKeys();
       const onMouseDown = (e) => {
-        if (!this.canvas) return;
+        if (!this.canvas || !this.isGameplayAllowed()) return;
         const rect = this.canvas.getBoundingClientRect();
         const sx = e.clientX - rect.left;
         const sy = e.clientY - rect.top;
@@ -6283,14 +6388,25 @@
       };
       window.addEventListener("keydown", onKeyDown);
       window.addEventListener("keyup", onKeyUp);
+      window.addEventListener("blur", onBlur);
       if (this.canvas) this.canvas.addEventListener("mousedown", onMouseDown);
       this.listeners.push(
         () => window.removeEventListener("keydown", onKeyDown),
         () => window.removeEventListener("keyup", onKeyUp),
+        () => window.removeEventListener("blur", onBlur),
         () => {
           if (this.canvas) this.canvas.removeEventListener("mousedown", onMouseDown);
         }
       );
+    }
+    isGameplayAllowed() {
+      const game = this.world.game;
+      return (!game || game.state === "RUNNING") && this.world._sectorOperationCount === 0;
+    }
+    isUiTarget(target) {
+      if (!target) return false;
+      if (target.isContentEditable) return true;
+      return !!target.closest?.('input, textarea, select, button, [contenteditable=""], [contenteditable="true"], [role="textbox"]');
     }
     handleKeyDown(e) {
       const k = this.keyBindings;
@@ -6380,8 +6496,13 @@
     }
     resetKeys() {
       this.keyBindings = { ...GAME_KEYS };
+      this.resetPressedKeys();
+    }
+    resetPressedKeys() {
+      this.keys = {};
     }
     destroy() {
+      this.resetPressedKeys();
       for (const off of this.listeners) off();
       this.listeners = [];
     }
@@ -6847,9 +6968,24 @@
       document.body.appendChild(this.container);
     }
     toggle() {
-      this.visible = !this.visible;
-      this.container.style.display = this.visible ? "block" : "none";
-      if (this.visible) this.render();
+      if (this.visible) {
+        this.hide({ resume: true });
+      } else {
+        this.show();
+      }
+    }
+    show({ pause = true } = {}) {
+      if (this.visible) return false;
+      this.visible = true;
+      this.container.style.display = "block";
+      if (pause) this.world.game?.pause("menu");
+      this.render();
+      return true;
+    }
+    hide({ resume = false } = {}) {
+      this.visible = false;
+      this.container.style.display = "none";
+      if (resume) this.world.game?.resume();
     }
     async render() {
       const saves = await this.saveManager.listSaves();
@@ -6889,7 +7025,7 @@
       </div>
     `;
       this.container.querySelector("#menu-data").onclick = () => {
-        this.toggle();
+        this.hide();
         this.world.ui.dataScreen.toggle();
       };
       this.container.querySelectorAll("button[data-action]").forEach((btn) => {
@@ -6920,12 +7056,12 @@
       });
     }
     async handle(action) {
-      if (action === "resume") this.toggle();
+      if (action === "resume") this.hide({ resume: true });
       else if (action === "quit") {
         await this.saveManager.saveManual(1);
         this.world.eventBus.emit("hud:message", t("save.saved"));
       } else if (action === "settings") {
-        this.toggle();
+        this.hide();
         this.world.ui.settings.toggle();
       } else if (action === "saves") {
         const el = this.container.querySelector("#menu-saves");
@@ -7164,7 +7300,10 @@
         </button>
       </div>
     `;
-      this.container.querySelector("#data-back").onclick = () => this.toggle();
+      this.container.querySelector("#data-back").onclick = async () => {
+        await this.toggle();
+        if (this.world.ui.menu && !this.world.ui.menu.visible) this.world.ui.menu.show();
+      };
       this.container.querySelector("#data-import").onclick = () => this.openImportDialog();
       this.container.querySelector("#data-delete").onclick = () => this.handleDeleteAll();
     }
@@ -7787,7 +7926,7 @@
       const active = /* @__PURE__ */ new Set();
       for (const smoke of this.world.smokeClouds) {
         if (smoke.sectorId !== this.world.currentSectorId) continue;
-        const elapsed = performance.now() - smoke.createdAt;
+        const elapsed = this.world.clock.now() - smoke.createdAt;
         if (elapsed > smoke.duration) continue;
         active.add(smoke);
         let el = this.smokeElements.get(smoke);
@@ -7998,12 +8137,19 @@
     constructor(db, assets) {
       this.db = db;
       this.assets = assets;
-      this.world = new World(db, assets);
+      this.clock = new SimulationClock();
+      this.world = new World(db, assets, this.clock);
       this.world.game = this;
       this.saveManager = new SaveManager(db, this.world);
       this.settings = new SettingsStore();
       this.lastTime = 0;
       this.running = false;
+      this.state = GameEngine.STATE.READY;
+      this.rafId = null;
+      this.loopGeneration = 0;
+      this.stateBeforeOperation = null;
+      this.lifecycleListeners = [];
+      this.lifecycleListenersBound = false;
       this.autoSaveTimer = 0;
       this.worldDataMissing = false;
       this.dom = null;
@@ -8015,6 +8161,7 @@
       injectRendererStyles();
       this.createDOM();
       this.bindUI();
+      this.bindLifecycleListeners();
       this.world.eventBus.on("player:died", () => this.onPlayerDied());
       this.world.eventBus.on("player:respawned", () => this.onPlayerRespawned());
       try {
@@ -8145,15 +8292,109 @@
     onPlayerRespawned() {
       this.world.eventBus.emit("hud:message", "Респавн");
     }
-    start() {
-      this.running = true;
-      this.lastTime = performance.now();
-      requestAnimationFrame((t2) => this.loop(t2));
+    bindLifecycleListeners() {
+      if (this.lifecycleListenersBound) return;
+      const onBlur = () => this.pause("window-blur");
+      const onVisibilityChange = () => {
+        if (document.visibilityState === "hidden") this.pause("document-hidden");
+      };
+      window.addEventListener("blur", onBlur);
+      document.addEventListener("visibilitychange", onVisibilityChange);
+      this.lifecycleListeners.push(
+        () => window.removeEventListener("blur", onBlur),
+        () => document.removeEventListener("visibilitychange", onVisibilityChange)
+      );
+      this.lifecycleListenersBound = true;
     }
-    loop(now) {
-      if (!this.running) return;
-      const dt = Math.min((now - this.lastTime) / 1e3, 0.1);
+    start() {
+      if (this.state === GameEngine.STATE.RUNNING) return false;
+      if (this.state === GameEngine.STATE.STOPPING) return false;
+      if (this.state === GameEngine.STATE.OPERATING) {
+        this.stateBeforeOperation = GameEngine.STATE.RUNNING;
+        return true;
+      }
+      this.setState(GameEngine.STATE.RUNNING);
+      this.lastTime = performance.now();
+      this.scheduleFrame();
+      return true;
+    }
+    pause(reason = "manual") {
+      if (this.state === GameEngine.STATE.OPERATING) {
+        this.stateBeforeOperation = GameEngine.STATE.PAUSED;
+        this.input?.resetPressedKeys();
+        if (reason === "window-blur" || reason === "document-hidden") {
+          this.world.ui?.menu?.show({ pause: false });
+        }
+        return true;
+      }
+      if (this.state !== GameEngine.STATE.RUNNING) return false;
+      this.pauseReason = reason;
+      this.setState(GameEngine.STATE.PAUSED);
+      this.stopLoop();
+      this.input?.resetPressedKeys();
+      if (reason === "window-blur" || reason === "document-hidden") {
+        this.world.ui?.menu?.show({ pause: false });
+      }
+      return true;
+    }
+    resume() {
+      if (this.state === GameEngine.STATE.OPERATING) {
+        this.stateBeforeOperation = GameEngine.STATE.RUNNING;
+        return true;
+      }
+      if (this.state !== GameEngine.STATE.PAUSED) return false;
+      this.setState(GameEngine.STATE.RUNNING);
+      this.lastTime = performance.now();
+      this.scheduleFrame();
+      return true;
+    }
+    setState(state) {
+      const previous = this.state;
+      const realNow = performance.now();
+      if (previous === GameEngine.STATE.RUNNING && state !== GameEngine.STATE.RUNNING) {
+        this.clock.pause(realNow);
+      } else if (previous !== GameEngine.STATE.RUNNING && state === GameEngine.STATE.RUNNING) {
+        this.clock.resume(realNow);
+      }
+      this.state = state;
+      this.running = state === GameEngine.STATE.RUNNING;
+      this.world?.eventBus?.emit("game:state-changed", state);
+    }
+    onWorldOperationChanged(operationCount) {
+      const active = operationCount > 0;
+      if (active) {
+        if (this.state !== GameEngine.STATE.OPERATING) {
+          this.stateBeforeOperation = this.state;
+          this.setState(GameEngine.STATE.OPERATING);
+          this.stopLoop();
+          this.input?.resetPressedKeys();
+        }
+        return;
+      }
+      if (this.state !== GameEngine.STATE.OPERATING) return;
+      const nextState = this.stateBeforeOperation || GameEngine.STATE.READY;
+      this.stateBeforeOperation = null;
+      this.setState(nextState);
+      if (nextState === GameEngine.STATE.RUNNING) {
+        this.lastTime = performance.now();
+        this.scheduleFrame();
+      }
+    }
+    scheduleFrame() {
+      if (this.rafId !== null || this.state !== GameEngine.STATE.RUNNING) return;
+      const generation = this.loopGeneration;
+      let requestedId = null;
+      requestedId = requestAnimationFrame((now) => {
+        if (this.rafId === requestedId) this.rafId = null;
+        this.loop(now, generation);
+      });
+      this.rafId = requestedId;
+    }
+    loop(now, generation = this.loopGeneration) {
+      if (generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
+      const dt = this.clock.advance(now) / 1e3;
       this.lastTime = now;
+      const gameNow = this.clock.now();
       if (!this.worldDataMissing && this.world.player && this.world.grid.sector) {
         if (this.world.player.isAlive) {
           const move = this.input.getMoveDir();
@@ -8161,23 +8402,48 @@
             this.world.tryPlayerMove(move.dx, move.dy);
           }
         }
-        this.world.update(dt, now);
-        this.world.ui.hud.update(this.world.player, this.world.currentSectorId, this.world.aliveBotCount());
-        this.world.ui.minimap.draw();
-        this.world.ui.globalMap.draw();
-        if (this.debug.enabled) this.debug.redraw();
-        this.renderer.draw();
-        if (now - this.autoSaveTimer > 5 * 60 * 1e3) {
-          this.autoSaveTimer = now;
-          this.saveManager.saveAuto().catch((e) => console.error("[AutoSave]", e));
+        if (this.state === GameEngine.STATE.RUNNING) this.world.update(dt, gameNow);
+        if (this.state === GameEngine.STATE.RUNNING) {
+          this.world.ui.hud.update(this.world.player, this.world.currentSectorId, this.world.aliveBotCount());
+          this.world.ui.minimap.draw();
+          this.world.ui.globalMap.draw();
+          if (this.debug.enabled) this.debug.redraw();
+          this.renderer.draw();
+          if (now - this.autoSaveTimer > 5 * 60 * 1e3) {
+            this.autoSaveTimer = now;
+            this.saveManager.saveAuto().catch((e) => console.error("[AutoSave]", e));
+          }
         }
       }
-      requestAnimationFrame((t2) => this.loop(t2));
+      this.scheduleFrame();
     }
+    stopLoop() {
+      this.loopGeneration++;
+      if (this.rafId !== null) {
+        cancelAnimationFrame(this.rafId);
+        this.rafId = null;
+      }
+    }
+    // stop() is a reversible simulation stop. Full runtime destruction and a
+    // reusable READY application shell are implemented in the disposal stage.
     stop() {
-      this.running = false;
+      this.stopLoop();
+      this.input?.resetPressedKeys();
+      this.setState(GameEngine.STATE.READY);
+    }
+    destroyLifecycleListeners() {
+      for (const off of this.lifecycleListeners) off();
+      this.lifecycleListeners = [];
+      this.lifecycleListenersBound = false;
     }
   }
+  GameEngine.STATE = Object.freeze({
+    READY: "READY",
+    RUNNING: "RUNNING",
+    PAUSED: "PAUSED",
+    OPERATING: "OPERATING",
+    STOPPING: "STOPPING"
+  });
   (async function main() {
     const db = new DBManager();
     await db.init();

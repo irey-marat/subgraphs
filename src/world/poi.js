@@ -16,7 +16,7 @@ export class POIManager {
       radius, capacity, ttl,
       data,
       state: POI_STATE.ACTIVE,
-      createdAt: performance.now()
+      createdAt: this.world.clock.now()
     };
     this.pois.set(id, poi);
     return poi;
@@ -31,7 +31,7 @@ export class POIManager {
   }
 
   createAlert({ sectorId, gx, gy }) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     for (const poi of this.pois.values()) {
       if (poi.type !== POI_TYPE.ALERT) continue;
       if (poi.state !== POI_STATE.ACTIVE) continue;
@@ -85,14 +85,33 @@ export class POIManager {
     }
   }
 
-  serialize() {
-    const out = [];
-    for (const poi of this.pois.values()) out.push(poi);
-    return out;
+  serializeList(pois, now = this.world.clock.now()) {
+    return Array.from(pois || [], (poi) => {
+      const { createdAt, ...data } = poi;
+      return { ...data, ageMs: Math.max(0, now - createdAt) };
+    });
   }
 
-  deserialize(arr) {
+  serialize(now = this.world.clock.now()) {
+    return this.serializeList(this.pois.values(), now);
+  }
+
+  deserializeList(arr, now = this.world.clock.now()) {
+    return (arr || []).flatMap((saved) => {
+      if (!saved?.id) return [];
+      const { ageMs, ...poi } = saved;
+      let age;
+      if (Number.isFinite(ageMs)) age = Math.max(0, ageMs);
+      else if (Number.isFinite(poi.createdAt) && poi.createdAt <= now) age = Math.max(0, now - poi.createdAt);
+      else age = poi.ttl === null || poi.ttl === undefined ? 0 : Math.max(0, poi.ttl) + 1;
+      const numericId = Number(String(poi.id).replace(/^poi_/, ''));
+      if (Number.isFinite(numericId)) this.nextId = Math.max(this.nextId, numericId + 1);
+      return [{ ...poi, createdAt: now - age }];
+    });
+  }
+
+  deserialize(arr, now = this.world.clock.now()) {
     this.pois.clear();
-    for (const poi of arr || []) this.pois.set(poi.id, poi);
+    for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);
   }
 }

@@ -23,9 +23,26 @@ export class Menu {
   }
 
   toggle() {
-    this.visible = !this.visible;
-    this.container.style.display = this.visible ? 'block' : 'none';
-    if (this.visible) this.render();
+    if (this.visible) {
+      this.hide({ resume: true });
+    } else {
+      this.show();
+    }
+  }
+
+  show({ pause = true } = {}) {
+    if (this.visible) return false;
+    this.visible = true;
+    this.container.style.display = 'block';
+    if (pause) this.world.game?.pause('menu');
+    this.render();
+    return true;
+  }
+
+  hide({ resume = false } = {}) {
+    this.visible = false;
+    this.container.style.display = 'none';
+    if (resume) this.world.game?.resume();
   }
 
   async render() {
@@ -70,7 +87,7 @@ export class Menu {
     `;
 
     this.container.querySelector('#menu-data').onclick = () => {
-      this.toggle();
+      this.hide();
       this.world.ui.dataScreen.toggle();
     };
 
@@ -106,12 +123,12 @@ export class Menu {
   }
 
   async handle(action) {
-    if (action === 'resume') this.toggle();
+    if (action === 'resume') this.hide({ resume: true });
     else if (action === 'quit') {
       await this.saveManager.saveManual(1);
       this.world.eventBus.emit('hud:message', t('save.saved'));
     } else if (action === 'settings') {
-      this.toggle();
+      this.hide();
       this.world.ui.settings.toggle();
     } else if (action === 'saves') {
       const el = this.container.querySelector('#menu-saves');

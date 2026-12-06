@@ -10,7 +10,7 @@ export class GroupManager {
     this.groups = new Map();
     this.botToGroup = new Map();
     this.nextGroupId = 1;
-    this.lastUpdate = 0;
+    this.lastUpdate = -Infinity;
     this.unsubscribeDeath = this.world.eventBus?.on('entity:died', (event) => this.handleEntityDeath(event)) || null;
   }
 
@@ -130,7 +130,7 @@ export class GroupManager {
   handleEntityDeath(event) {
     if (!event?.entity) return;
     const deceased = event.entity;
-    const now = event.time || performance.now();
+    const now = event.time ?? this.world.clock.now();
     const oldGroup = this.getGroupForBot(deceased);
     const oldGroupId = oldGroup?.id || null;
 
@@ -276,12 +276,12 @@ export class GroupManager {
 
     const current = group.sharedLastKnown;
     if (!current) {
-      group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time || performance.now(), conf: pos.conf || 0.85 };
+      group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time ?? this.world.clock.now(), conf: pos.conf || 0.85 };
       return;
     }
 
-    if ((pos.time || 0) > current.time) {
-      group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time || performance.now(), conf: pos.conf || 0.85 };
+    if ((pos.time ?? 0) > current.time) {
+      group.sharedLastKnown = { gx: pos.gx, gy: pos.gy, time: pos.time ?? this.world.clock.now(), conf: pos.conf || 0.85 };
     }
   }
 
@@ -295,7 +295,7 @@ export class GroupManager {
     const group = this.getGroupForBot(bot);
     if (!group) return;
 
-    const now = performance.now();
+    const now = this.world.clock.now();
     group.actionLog.push({
       botId: bot.id,
       type,
@@ -311,7 +311,7 @@ export class GroupManager {
   getGroupActions(bot) {
     const group = this.getGroupForBot(bot);
     if (!group) return [];
-    const now = performance.now();
+    const now = this.world.clock.now();
     return group.actionLog.filter((e) => now - e.time < GROUP_CONFIG.GROUP_ACTION_TTL);
   }
 

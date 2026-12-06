@@ -31,7 +31,7 @@ export class Entity {
     this.spriteElement = null;
     this.hpBarElement = null;
     this.facingAngle = 0;
-    this.lastTurnTime = performance.now();
+    this.lastTurnTime = this.world.clock.now();
     this.lastMoveOrTurn = this.lastTurnTime;
 
     this.activeWeaponSlot = 'primary';
@@ -41,7 +41,7 @@ export class Entity {
     this.isReloading = false;
     this.reloadEndTime = 0;
     this.reloadToken = 0;
-    this.lastShotTime = 0;
+    this.lastShotTime = -1e12;
 
     this.recoil = 0;
     this.suppression = 0;
@@ -106,7 +106,7 @@ export class Entity {
 
   faceMovementDirection(movementDurationMs = 150) {
     if (this.moveDirection.dx !== 0 || this.moveDirection.dy !== 0) {
-      const now = performance.now();
+      const now = this.world.clock.now();
       this.facingAngle = Math.atan2(this.moveDirection.dy, this.moveDirection.dx);
       this.lastMoveOrTurn = now;
       this.movementUntil = Math.max(this.movementUntil || 0, now + Math.max(0, movementDurationMs));
@@ -123,11 +123,14 @@ export class Entity {
     angleDelta = Math.atan2(Math.sin(angleDelta), Math.cos(angleDelta));
     if (Math.abs(angleDelta) > 0.015) {
       this.facingAngle = targetAngle;
-      this.lastMoveOrTurn = performance.now();
+      this.lastMoveOrTurn = this.world.clock.now();
     }
   }
 
-  smoothFaceTarget(targetGx, targetGy, now) {
+  smoothFaceTarget(targetGx, targetGy, _now) {
+    // AI currently supplies wall-clock timestamps; aiming state belongs to the
+    // simulation clock and must freeze with the rest of entity behavior.
+    const now = this.world.clock.now();
     const dx = targetGx - this.gx;
     const dy = targetGy - this.gy;
     if (dx === 0 && dy === 0) return;
@@ -157,7 +160,7 @@ export class Entity {
   }
 
   calculateAccuracy(weapon) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     let acc = weapon.accuracy;
 
     acc *= (1 - this.suppression * 0.5);
@@ -183,7 +186,7 @@ export class Entity {
   shoot(targetGx, targetGy, options = {}) {
     const weapon = this.getActiveWeapon();
     if (!weapon) return false;
-    const now = performance.now();
+    const now = this.world.clock.now();
     if (this.isReloading) return false;
     if (now - this.lastShotTime < weapon.fireRate) return false;
     if (this.currentAmmo <= 0) { this.reload(); return false; }
@@ -225,7 +228,7 @@ export class Entity {
     const weaponId = this.currentWeaponId;
     const finishBurst = () => {
       self.currentBurstId = null;
-      if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = performance.now();
+      if (self.botBrain && fired > 0) self.botBrain.lastBurstEndTime = self.world.clock.now();
     };
     const fireNext = () => {
       if (self.currentBurstId !== burstId) return;
@@ -239,7 +242,7 @@ export class Entity {
         return;
       }
 
-      const now = performance.now();
+      const now = self.world.clock.now();
       if (typeof options.shouldContinueBurst === 'function' &&
           !options.shouldContinueBurst({ targetGx, targetGy, weapon, now, fired })) {
         finishBurst();
@@ -269,7 +272,7 @@ export class Entity {
 
   fireSingle(targetGx, targetGy, weapon) {
     if (this.currentAmmo <= 0) { this.reload(); return false; }
-    const now = performance.now();
+    const now = this.world.clock.now();
     const finalAccuracy = this.calculateAccuracy(weapon);
     // lastShotTime represents an actual projectile, not the start of a burst.
     // Updating it after accuracy calculation also preserves first-shot accuracy.
@@ -332,7 +335,7 @@ export class Entity {
   }
 
   throwGrenade(targetGx, targetGy, itemId) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     if (now - this.lastShotTime < 500) return false;
     if (!targetGx && targetGx !== 0) return false;
     if (!targetGy && targetGy !== 0) return false;
@@ -383,7 +386,7 @@ export class Entity {
     if (this.currentAmmo === weapon.magazineSize) return;
     this.currentBurstId = null;
     this.isReloading = true;
-    this.reloadEndTime = performance.now() + weapon.reloadTime;
+    this.reloadEndTime = this.world.clock.now() + weapon.reloadTime;
     const self = this;
     const weaponId = this.currentWeaponId;
     const token = ++this.reloadToken;
@@ -397,7 +400,7 @@ export class Entity {
   }
 
   updateRecovery(dt) {
-    const now = performance.now();
+    const now = this.world.clock.now();
     const weapon = this.getActiveWeapon();
 
     if (this.recoil > 0) {

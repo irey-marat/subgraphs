@@ -73,7 +73,10 @@ export class DataScreen {
       </div>
     `;
 
-    this.container.querySelector('#data-back').onclick = () => this.toggle();
+    this.container.querySelector('#data-back').onclick = async () => {
+      await this.toggle();
+      if (this.world.ui.menu && !this.world.ui.menu.visible) this.world.ui.menu.show();
+    };
     this.container.querySelector('#data-import').onclick = () => this.openImportDialog();
     this.container.querySelector('#data-delete').onclick = () => this.handleDeleteAll();
   }

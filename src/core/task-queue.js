@@ -1,15 +1,25 @@
-// src/core/task-queue.js
-
+// Delayed gameplay work is scheduled against SimulationClock, never wall time.
 export class TaskQueue {
-  constructor() {
+  constructor(clock = null) {
+    this.clock = clock;
     this.tasks = [];
+    this.nextId = 1;
   }
 
   schedule(delayMs, fn) {
-    this.tasks.push({ time: performance.now() + delayMs, fn });
+    const id = this.nextId++;
+    const now = this.clock ? this.clock.now() : performance.now();
+    this.tasks.push({ id, time: now + Math.max(0, Number(delayMs) || 0), fn });
+    return id;
   }
 
-  update(now) {
+  cancel(id) {
+    const before = this.tasks.length;
+    this.tasks = this.tasks.filter((task) => task.id !== id);
+    return this.tasks.length !== before;
+  }
+
+  update(now = this.clock ? this.clock.now() : performance.now()) {
     if (this.tasks.length === 0) return;
     const ready = [];
     const pending = [];

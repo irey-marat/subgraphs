@@ -14,18 +14,26 @@ import { Renderer, injectRendererStyles } from '../render/renderer.js';
 import { SaveManager } from '../save/save-manager.js';
 import { applyPlayerLoadout } from './loadout.js';
 import { VIEW_W, VIEW_H, CELL_SIZE } from '../core/constants.js';
+import { SimulationClock } from '../core/simulation-clock.js';
 
 export class GameEngine {
   constructor(db, assets) {
     this.db = db;
     this.assets = assets;
-    this.world = new World(db, assets);
+    this.clock = new SimulationClock();
+    this.world = new World(db, assets, this.clock);
     this.world.game = this;
     this.saveManager = new SaveManager(db, this.world);
     this.settings = new SettingsStore();
 
     this.lastTime = 0;
-    this.running = false;
+    this.running = false; // Backward-compatible mirror of state === RUNNING.
+    this.state = GameEngine.STATE.READY;
+    this.rafId = null;
+    this.loopGeneration = 0;
+    this.stateBeforeOperation = null;
+    this.lifecycleListeners = [];
+    this.lifecycleListenersBound = false;
     this.autoSaveTimer = 0;
     this.worldDataMissing = false;
 
@@ -39,6 +47,7 @@ export class GameEngine {
     injectRendererStyles();
     this.createDOM();
     this.bindUI();
+    this.bindLifecycleListeners();
 
     this.world.eventBus.on('player:died', () => this.onPlayerDied());
     this.world.eventBus.on('player:respawned', () => this.onPlayerRespawned());
@@ -198,16 +207,122 @@ export class GameEngine {
     this.world.eventBus.emit('hud:message', 'Респавн');
   }
 
-  start() {
-    this.running = true;
-    this.lastTime = performance.now();
-    requestAnimationFrame((t) => this.loop(t));
+  bindLifecycleListeners() {
+    if (this.lifecycleListenersBound) return;
+    const onBlur = () => this.pause('window-blur');
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') this.pause('document-hidden');
+    };
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    this.lifecycleListeners.push(
+      () => window.removeEventListener('blur', onBlur),
+      () => document.removeEventListener('visibilitychange', onVisibilityChange)
+    );
+    this.lifecycleListenersBound = true;
   }
 
-  loop(now) {
-    if (!this.running) return;
-    const dt = Math.min((now - this.lastTime) / 1000, 0.1);
+  start() {
+    if (this.state === GameEngine.STATE.RUNNING) return false;
+    if (this.state === GameEngine.STATE.STOPPING) return false;
+
+    if (this.state === GameEngine.STATE.OPERATING) {
+      this.stateBeforeOperation = GameEngine.STATE.RUNNING;
+      return true;
+    }
+
+    this.setState(GameEngine.STATE.RUNNING);
+    this.lastTime = performance.now();
+    this.scheduleFrame();
+    return true;
+  }
+
+  pause(reason = 'manual') {
+    if (this.state === GameEngine.STATE.OPERATING) {
+      this.stateBeforeOperation = GameEngine.STATE.PAUSED;
+      this.input?.resetPressedKeys();
+      if (reason === 'window-blur' || reason === 'document-hidden') {
+        this.world.ui?.menu?.show({ pause: false });
+      }
+      return true;
+    }
+    if (this.state !== GameEngine.STATE.RUNNING) return false;
+
+    this.pauseReason = reason;
+    this.setState(GameEngine.STATE.PAUSED);
+    this.stopLoop();
+    this.input?.resetPressedKeys();
+    if (reason === 'window-blur' || reason === 'document-hidden') {
+      this.world.ui?.menu?.show({ pause: false });
+    }
+    return true;
+  }
+
+  resume() {
+    if (this.state === GameEngine.STATE.OPERATING) {
+      this.stateBeforeOperation = GameEngine.STATE.RUNNING;
+      return true;
+    }
+    if (this.state !== GameEngine.STATE.PAUSED) return false;
+
+    this.setState(GameEngine.STATE.RUNNING);
+    // Reset the frame baseline so time spent in the pause is never simulated.
+    this.lastTime = performance.now();
+    this.scheduleFrame();
+    return true;
+  }
+
+  setState(state) {
+    const previous = this.state;
+    const realNow = performance.now();
+    if (previous === GameEngine.STATE.RUNNING && state !== GameEngine.STATE.RUNNING) {
+      this.clock.pause(realNow);
+    } else if (previous !== GameEngine.STATE.RUNNING && state === GameEngine.STATE.RUNNING) {
+      this.clock.resume(realNow);
+    }
+    this.state = state;
+    this.running = state === GameEngine.STATE.RUNNING;
+    this.world?.eventBus?.emit('game:state-changed', state);
+  }
+
+  onWorldOperationChanged(operationCount) {
+    const active = operationCount > 0;
+    if (active) {
+      if (this.state !== GameEngine.STATE.OPERATING) {
+        this.stateBeforeOperation = this.state;
+        this.setState(GameEngine.STATE.OPERATING);
+        this.stopLoop();
+        this.input?.resetPressedKeys();
+      }
+      return;
+    }
+
+    if (this.state !== GameEngine.STATE.OPERATING) return;
+    const nextState = this.stateBeforeOperation || GameEngine.STATE.READY;
+    this.stateBeforeOperation = null;
+    this.setState(nextState);
+    if (nextState === GameEngine.STATE.RUNNING) {
+      this.lastTime = performance.now();
+      this.scheduleFrame();
+    }
+  }
+
+  scheduleFrame() {
+    if (this.rafId !== null || this.state !== GameEngine.STATE.RUNNING) return;
+    const generation = this.loopGeneration;
+    let requestedId = null;
+    requestedId = requestAnimationFrame((now) => {
+      if (this.rafId === requestedId) this.rafId = null;
+      this.loop(now, generation);
+    });
+    this.rafId = requestedId;
+  }
+
+  loop(now, generation = this.loopGeneration) {
+    if (generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
+    const dt = this.clock.advance(now) / 1000;
     this.lastTime = now;
+    const gameNow = this.clock.now();
 
     if (!this.worldDataMissing && this.world.player && this.world.grid.sector) {
       if (this.world.player.isAlive) {
@@ -217,25 +332,55 @@ export class GameEngine {
         }
       }
 
-      this.world.update(dt, now);
+      // A sector operation may begin during player movement; World also guards
+      // update() itself so no simulation step can cross the operation boundary.
+      if (this.state === GameEngine.STATE.RUNNING) this.world.update(dt, gameNow);
 
-      this.world.ui.hud.update(this.world.player, this.world.currentSectorId, this.world.aliveBotCount());
-      this.world.ui.minimap.draw();
-      this.world.ui.globalMap.draw();
+      if (this.state === GameEngine.STATE.RUNNING) {
+        this.world.ui.hud.update(this.world.player, this.world.currentSectorId, this.world.aliveBotCount());
+        this.world.ui.minimap.draw();
+        this.world.ui.globalMap.draw();
 
-      if (this.debug.enabled) this.debug.redraw();
-      this.renderer.draw();
+        if (this.debug.enabled) this.debug.redraw();
+        this.renderer.draw();
 
-      if (now - this.autoSaveTimer > 5 * 60 * 1000) {
-        this.autoSaveTimer = now;
-        this.saveManager.saveAuto().catch((e) => console.error('[AutoSave]', e));
+        if (now - this.autoSaveTimer > 5 * 60 * 1000) {
+          this.autoSaveTimer = now;
+          this.saveManager.saveAuto().catch((e) => console.error('[AutoSave]', e));
+        }
       }
     }
 
-    requestAnimationFrame((t) => this.loop(t));
+    this.scheduleFrame();
   }
 
+  stopLoop() {
+    this.loopGeneration++;
+    if (this.rafId !== null) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+  }
+
+  // stop() is a reversible simulation stop. Full runtime destruction and a
+  // reusable READY application shell are implemented in the disposal stage.
   stop() {
-    this.running = false;
+    this.stopLoop();
+    this.input?.resetPressedKeys();
+    this.setState(GameEngine.STATE.READY);
+  }
+
+  destroyLifecycleListeners() {
+    for (const off of this.lifecycleListeners) off();
+    this.lifecycleListeners = [];
+    this.lifecycleListenersBound = false;
   }
 }
+
+GameEngine.STATE = Object.freeze({
+  READY: 'READY',
+  RUNNING: 'RUNNING',
+  PAUSED: 'PAUSED',
+  OPERATING: 'OPERATING',
+  STOPPING: 'STOPPING'
+});

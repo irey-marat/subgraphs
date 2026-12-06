@@ -8,6 +8,7 @@ import { POIManager } from './poi.js';
 import { SpawnManager } from './spawn-manager.js';
 import { SoundManager } from '../core/sound.js';
 import { TaskQueue } from '../core/task-queue.js';
+import { SimulationClock } from '../core/simulation-clock.js';
 import { EventBus } from '../core/event-bus.js';
 import { Pathfinding } from '../ai/pathfinding.js';
 import { RadioManager } from '../ai/communication.js';
@@ -33,12 +34,13 @@ const GRENADE_THROW_RANGE = 5;
 const SAVE_VERSION = 2;
 
 export class World {
-  constructor(db, assets) {
+  constructor(db, assets, clock = new SimulationClock()) {
     this.db = db;
     this.assets = assets;
+    this.clock = clock;
     this.game = null;
     this.eventBus = new EventBus();
-    this.taskQueue = new TaskQueue();
+    this.taskQueue = new TaskQueue(this.clock);
 
     this.entities = new Map();
     this.projectiles = [];
@@ -359,17 +361,16 @@ export class World {
     return Math.max(Math.abs(gx - SAFE_ZONE.gx), Math.abs(gy - SAFE_ZONE.gy)) <= SAFE_ZONE.radius;
   }
 
-  createSmokeCloud({ sectorId, gx, gy, radius, duration, owner }) {
+  createSmokeCloud({ sectorId, gx, gy, radius, duration }) {
     this.smokeClouds.push({
       sectorId, gx, gy, radius, duration,
-      owner,
-      createdAt: performance.now()
+      createdAt: this.clock.now()
     });
     this.eventBus.emit('fx:smoke', { gx, gy, radius });
   }
 
   isSmokeAt(gx, gy) {
-    const now = performance.now();
+    const now = this.clock.now();
     for (const smoke of this.smokeClouds) {
       if (smoke.sectorId !== this.currentSectorId) continue;
       if (now - smoke.createdAt > smoke.duration) continue;
@@ -416,7 +417,7 @@ export class World {
   checkHit(gx, gy, owner) {
     if (owner !== this.player) {
       if (this.player.isAlive && this.player.gx === gx && this.player.gy === gy) {
-        const playerIsInvulnerable = this.player.invulnerableUntil > performance.now();
+        const playerIsInvulnerable = this.player.invulnerableUntil > this.clock.now();
         if (!playerIsInvulnerable) return this.player;
         // Invulnerability protects the player; it must not make the entire
         // grid cell transparent to a projectile that may intersect another entity.
@@ -493,7 +494,7 @@ export class World {
         entity, entityId: entity.id, isPlayer: !!entity.isPlayer,
         gx: entity.gx, gy: entity.gy, sectorId: this.currentSectorId,
         source: deathInfo.source || null, damage: deathInfo.damage ?? null,
-        zone: deathInfo.zone || null, time: performance.now()
+        zone: deathInfo.zone || null, time: this.clock.now()
       });
     }
     this.entities.delete(entity.id);
@@ -507,7 +508,7 @@ export class World {
 
   cancelPendingRespawn() {
     if (this.respawnTimer !== null) {
-      clearTimeout(this.respawnTimer);
+      this.taskQueue.cancel(this.respawnTimer);
       this.respawnTimer = null;
     }
     this.respawnGeneration = (this.respawnGeneration || 0) + 1;
@@ -520,11 +521,11 @@ export class World {
     this.eventBus.emit('player:died');
 
     const generation = this.cancelPendingRespawn();
-    this.respawnTimer = setTimeout(() => {
+    this.respawnTimer = this.taskQueue.schedule(3000, () => {
       if (generation !== this.respawnGeneration) return;
       this.respawnTimer = null;
       this.respawnPlayer(generation);
-    }, 3000);
+    });
   }
 
   async respawnPlayer(generation = this.respawnGeneration) {
@@ -552,7 +553,7 @@ export class World {
     player.currentBurstId = null;
     player.gx = SAFE_ZONE.gx;
     player.gy = SAFE_ZONE.gy;
-    player.invulnerableUntil = performance.now() + 1500;
+    player.invulnerableUntil = this.clock.now() + 1500;
 
     this.selectedBeltSlot = null;
     this.eventBus.emit('belt:selection', null);
@@ -570,7 +571,7 @@ export class World {
     for (const bot of this.entities.values()) {
       if (bot.isPlayer || !bot.botBrain) continue;
       bot.botBrain.state = 'patrol';
-      bot.botBrain.stateEntryTime = performance.now();
+      bot.botBrain.stateEntryTime = this.clock.now();
       bot.botBrain.currentIntent = 'patrol';
       bot.botBrain.interest = 0;
       bot.botBrain.awareness = 0;
@@ -699,12 +700,14 @@ export class World {
 
   _enqueueSectorOperation(operation) {
     this._sectorOperationCount++;
+    this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
     const result = this._sectorOperationQueue.then(operation, operation);
     // Keep the queue usable after a failed operation while returning the
     // original rejection to the caller.
     this._sectorOperationQueue = result.catch(() => {});
     return result.finally(() => {
       this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
+      this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
     });
   }
 
@@ -819,6 +822,27 @@ export class World {
     this.sectorStates.set(sectorId, { bots, pois });
   }
 
+
+  restoreSmokeClouds(savedClouds) {
+    const now = this.clock.now();
+    this.smokeClouds = (savedClouds || []).flatMap((saved) => {
+      const duration = Math.max(0, Number(saved.duration) || 0);
+      const smoke = {
+        sectorId: saved.sectorId,
+        gx: saved.gx,
+        gy: saved.gy,
+        radius: saved.radius,
+        duration
+      };
+      const remainingMs = saved.remainingMs;
+      const remaining = Number.isFinite(remainingMs)
+        ? Math.max(0, Math.min(duration, remainingMs))
+        : duration;
+      if (remaining <= 0) return [];
+      return [{ ...smoke, createdAt: now - (duration - remaining) }];
+    });
+  }
+
   restoreSectorState(sectorId) {
     const saved = this.sectorStates.get(sectorId);
     if (!saved) return;
@@ -868,6 +892,7 @@ export class World {
   }
 
   update(dt, now) {
+    if (this._sectorOperationCount > 0 || this._transitionPromise) return;
     if (!this.player || !this.grid.sector) return;
 
     this.taskQueue.update(now);
@@ -918,7 +943,7 @@ export class World {
       sectorStates.push({
         sectorId,
         bots: s.bots.map((b) => ({ ...b })),
-        pois: s.pois.map((p) => ({ ...p }))
+        pois: this.poiManager.serializeList(s.pois)
       });
     }
 
@@ -938,7 +963,7 @@ export class World {
         activeWeaponSlot: e.activeWeaponSlot
       });
     }
-    const currentPois = this.poiManager.getForSector(this.currentSectorId).map((p) => ({ ...p }));
+    const currentPois = this.poiManager.serializeList(this.poiManager.getForSector(this.currentSectorId));
 
     const currentSectorState = {
       sectorId: this.currentSectorId,
@@ -955,7 +980,16 @@ export class World {
       sectorStates,
       currentSectorState,
       allPois: this.poiManager.serialize(),
-      smokeClouds: this.smokeClouds.map((s) => ({ ...s })),
+      smokeClouds: this.smokeClouds
+        .filter((s) => this.clock.now() - s.createdAt < s.duration)
+        .map((s) => ({
+          sectorId: s.sectorId,
+          gx: s.gx,
+          gy: s.gy,
+          radius: s.radius,
+          duration: s.duration,
+          remainingMs: Math.max(0, s.duration - (this.clock.now() - s.createdAt))
+        })),
       nextEntityId: this._nextEntityId
     };
   }
@@ -1005,19 +1039,16 @@ export class World {
 
     this.sectorStates.clear();
     for (const s of data.sectorStates || []) {
-      this.sectorStates.set(s.sectorId, { bots: s.bots, pois: s.pois });
+      this.sectorStates.set(s.sectorId, { bots: s.bots, pois: this.poiManager.deserializeList(s.pois) });
     }
 
     if (data.currentSectorState) {
       const cs = data.currentSectorState;
-      this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: cs.pois });
+      this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: this.poiManager.deserializeList(cs.pois) });
     }
 
     this.poiManager.deserialize(data.allPois || []);
-    this.smokeClouds = (data.smokeClouds || []).map((s) => ({
-      ...s,
-      createdAt: performance.now()
-    }));
+    this.restoreSmokeClouds(data.smokeClouds || []);
 
     this.restoreSectorState(this.currentSectorId);
 

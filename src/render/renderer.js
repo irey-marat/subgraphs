@@ -214,7 +214,7 @@ export class Renderer {
 
     for (const smoke of this.world.smokeClouds) {
       if (smoke.sectorId !== this.world.currentSectorId) continue;
-      const elapsed = performance.now() - smoke.createdAt;
+      const elapsed = this.world.clock.now() - smoke.createdAt;
       if (elapsed > smoke.duration) continue;
 
       active.add(smoke);

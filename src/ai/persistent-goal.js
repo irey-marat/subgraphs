@@ -1,25 +1,26 @@
 /** Minimal persistent task state. Intent is a short-lived execution choice. */
 export class PersistentGoal {
-  constructor(initial = { type: 'patrol' }) {
-    this.active = initial ? { ...initial, startedAt: initial.startedAt || performance.now() } : null;
+  constructor(initial = { type: 'patrol' }, now = () => performance.now()) {
+    this.now = now;
+    this.active = initial ? { ...initial, startedAt: initial.startedAt ?? this.now() } : null;
     this.suspended = null;
   }
 
-  set(goal, now = performance.now()) {
+  set(goal, now = this.now()) {
     if (!goal || !goal.type) return false;
     this.active = { ...goal, startedAt: now };
     this.suspended = null;
     return true;
   }
 
-  suspend(reason, now = performance.now()) {
+  suspend(reason, now = this.now()) {
     if (!this.active) return false;
     this.suspended = { goal: this.active, reason, suspendedAt: now };
     this.active = null;
     return true;
   }
 
-  resume(now = performance.now()) {
+  resume(now = this.now()) {
     if (!this.suspended) return false;
     this.active = { ...this.suspended.goal, resumedAt: now };
     this.suspended = null;
@@ -31,7 +32,7 @@ export class PersistentGoal {
     this.suspended = null;
   }
 
-  serialize(now = performance.now()) {
+  serialize(now = this.now()) {
     const serializeGoal = (goal) => {
       if (!goal) return null;
       const result = { ...goal };
@@ -48,7 +49,7 @@ export class PersistentGoal {
     return { active, suspended };
   }
 
-  restore(data, now = performance.now()) {
+  restore(data, now = this.now()) {
     if (!data) return;
     const restoreGoal = (goal) => {
       if (!goal) return null;

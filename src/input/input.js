@@ -19,14 +19,24 @@ export class InputSystem {
 
   bind() {
     const onKeyDown = (e) => {
+      if (this.isUiTarget(e.target)) return;
+      if (!this.isGameplayAllowed()) {
+        // Focus loss pauses without necessarily opening the menu. Keep Escape
+        // available while paused so the player can reach the explicit Resume UI.
+        if (this.world.game?.state === 'PAUSED' && e.code === this.keyBindings.ESCAPE) {
+          this.world.ui?.menu?.toggle();
+        }
+        return;
+      }
       this.keys[e.code] = true;
       this.handleKeyDown(e);
     };
     const onKeyUp = (e) => {
       this.keys[e.code] = false;
     };
+    const onBlur = () => this.resetPressedKeys();
     const onMouseDown = (e) => {
-      if (!this.canvas) return;
+      if (!this.canvas || !this.isGameplayAllowed()) return;
       const rect = this.canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
@@ -35,12 +45,25 @@ export class InputSystem {
     };
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onBlur);
     if (this.canvas) this.canvas.addEventListener('mousedown', onMouseDown);
     this.listeners.push(
       () => window.removeEventListener('keydown', onKeyDown),
       () => window.removeEventListener('keyup', onKeyUp),
+      () => window.removeEventListener('blur', onBlur),
       () => { if (this.canvas) this.canvas.removeEventListener('mousedown', onMouseDown); }
     );
+  }
+
+  isGameplayAllowed() {
+    const game = this.world.game;
+    return (!game || game.state === 'RUNNING') && this.world._sectorOperationCount === 0;
+  }
+
+  isUiTarget(target) {
+    if (!target) return false;
+    if (target.isContentEditable) return true;
+    return !!target.closest?.('input, textarea, select, button, [contenteditable=""], [contenteditable="true"], [role="textbox"]');
   }
 
   handleKeyDown(e) {
@@ -127,9 +150,15 @@ export class InputSystem {
 
   resetKeys() {
     this.keyBindings = { ...GAME_KEYS };
+    this.resetPressedKeys();
+  }
+
+  resetPressedKeys() {
+    this.keys = {};
   }
 
   destroy() {
+    this.resetPressedKeys();
     for (const off of this.listeners) off();
     this.listeners = [];
   }

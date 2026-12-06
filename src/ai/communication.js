@@ -8,13 +8,13 @@ import {
 let nextRadioId = 1;
 
 export class RadioMessage {
-  constructor(type, sender, data, target = null) {
+  constructor(type, sender, data, target = null, time = 0) {
     this.id = nextRadioId++;
     this.type = type;
     this.sender = sender;
     this.target = target;
     this.data = data;
-    this.time = performance.now();
+    this.time = time;
   }
 }
 
@@ -24,7 +24,7 @@ export class RadioManager {
   }
 
   send(senderBrain, type, data, targetBot = null) {
-    const msg = new RadioMessage(type, senderBrain.entity, data, targetBot);
+    const msg = new RadioMessage(type, senderBrain.entity, data, targetBot, this.world.clock.now());
     senderBrain.lastRadioMessage = type;
     senderBrain.lastRadioMessageTime = msg.time;
 
