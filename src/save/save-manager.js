@@ -38,6 +38,21 @@ export class SaveManager {
   constructor(db, world) {
     this.db = db;
     this.world = world;
+    this.pendingSaves = new Set();
+    this.saveQueue = Promise.resolve();
+  }
+
+  enqueueSave(task) {
+    const operation = this.saveQueue.then(task);
+    // Keep the queue usable after a failed operation while preserving its result
+    // for the caller and the pending-operation barrier.
+    this.saveQueue = operation.catch(() => undefined);
+    this.pendingSaves.add(operation);
+    operation.then(
+      () => this.pendingSaves.delete(operation),
+      () => this.pendingSaves.delete(operation)
+    );
+    return operation;
   }
 
   migrate(data) {
@@ -60,29 +75,52 @@ export class SaveManager {
     return data;
   }
 
-  async saveAuto() {
+  saveAuto() {
+    return this.enqueueSave(() => this._saveAuto());
+  }
+
+  async _saveAuto() {
+    if (this.world.disposing || this.world.disposed) return false;
     if (this.world.whenSectorStable) await this.world.whenSectorStable();
+    if (this.world.disposing || this.world.disposed) return false;
     const data = this.world.serialize();
     data.version = SAVE_VERSION;
-    const prev = await this.db.get('saves', AUTO_KEY);
-    if (prev) await this.db.put('saves', AUTO_BACKUP_KEY, prev);
-    await this.db.put('saves', AUTO_KEY, { ...data, savedAt: Date.now() });
+    await this.db.writeAutoSave(data);
     return true;
   }
 
-  async saveManual(slot) {
+  saveManual(slot) {
+    return this.enqueueSave(() => this._saveManual(slot));
+  }
+
+  async _saveManual(slot) {
+    if (this.world.disposing || this.world.disposed) return false;
     if (slot < 1 || slot > MANUAL_MAX) return false;
     if (this.world.whenSectorStable) await this.world.whenSectorStable();
+    if (this.world.disposing || this.world.disposed) return false;
     const key = MANUAL_KEY_PREFIX + slot;
     const data = this.world.serialize();
     data.version = SAVE_VERSION;
-    await this.db.put('saves', key, { ...data, savedAt: Date.now() });
+    await this.db.writeManualSave(key, data);
     return true;
   }
 
+  async whenSavesIdle() {
+    while (this.pendingSaves.size) await Promise.allSettled(Array.from(this.pendingSaves));
+  }
+
   async load(key) {
+    await this.whenSavesIdle();
+    if (this.world.disposing || this.world.disposed || this.world.game?.state === 'STOPPING') return false;
     const raw = await this.db.get('saves', key);
+    if (this.world.disposing || this.world.disposed || this.world.game?.state === 'STOPPING') return false;
     if (!raw) return false;
+    const activeContent = await this.db.get('content_meta', 'active');
+    if (this.world.disposing || this.world.disposed || this.world.game?.state === 'STOPPING') return false;
+    if (activeContent?.contentId && raw.contentId !== activeContent.contentId) {
+      console.warn('[SaveManager] Save belongs to a different content package:', key);
+      return false;
+    }
 
     const version = raw.version || 1;
     if (version > SAVE_VERSION) {
@@ -110,6 +148,7 @@ export class SaveManager {
   async loadManual(slot) { return this.load(MANUAL_KEY_PREFIX + slot); }
 
   async listSaves() {
+    await this.whenSavesIdle();
     const out = { auto: null, autoBackup: null, manual: [] };
     out.auto = await this.db.get('saves', AUTO_KEY);
     out.autoBackup = await this.db.get('saves', AUTO_BACKUP_KEY);
@@ -121,15 +160,11 @@ export class SaveManager {
   }
 
   async deleteSave(key) {
-    await this.db.delete('saves', key);
+    return this.enqueueSave(() => this.db.delete('saves', key));
   }
 
   async deleteAllSaves() {
-    await this.db.deleteAllSaves();
+    return this.enqueueSave(() => this.db.deleteAllSaves());
   }
 
-  async deleteAllGameData() {
-    await this.db.clearAll();
-    await this.db.deleteAllSaves();
-  }
 }

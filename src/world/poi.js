@@ -110,6 +110,15 @@ export class POIManager {
     });
   }
 
+  replaceSector(sectorId, arr, now = this.world.clock.now()) {
+    // Sector snapshots are local. Replacing one must not erase POIs belonging
+    // to every other sector in the persistent world.
+    for (const [id, poi] of this.pois) {
+      if (poi.sectorId === sectorId) this.pois.delete(id);
+    }
+    for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);
+  }
+
   deserialize(arr, now = this.world.clock.now()) {
     this.pois.clear();
     for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);

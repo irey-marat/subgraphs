@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-12-06
+// @version      2026-12-09
 // @description  Subgraphs/Недографы
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -11,26 +11,36 @@
 (function() {
   "use strict";
   const DB_NAME = "subgraphs_db";
-  const DB_VERSION = 1;
-  const STORES = ["maps", "transitions", "sprites", "sounds", "saves", "spawn_points", "caches", "global_layout"];
+  const DB_VERSION = 2;
+  const STORES = ["maps", "transitions", "sprites", "sounds", "saves", "spawn_points", "content_meta"];
+  const WORLD_STATE_STORES = [];
+  const SETTINGS_KEY = "subgraphs_settings";
   class DBManager {
     constructor() {
       this.db = null;
     }
-    async init() {
+    async init({ onBlocked = null } = {}) {
       return new Promise((resolve, reject) => {
         const req = indexedDB.open(DB_NAME, DB_VERSION);
         req.onupgradeneeded = (e) => {
           const db = e.target.result;
           for (const name of STORES) {
-            if (!db.objectStoreNames.contains(name)) {
-              db.createObjectStore(name);
-            }
+            if (!db.objectStoreNames.contains(name)) db.createObjectStore(name);
+          }
+          for (const name of ["caches", "global_layout"]) {
+            if (db.objectStoreNames.contains(name)) db.deleteObjectStore(name);
           }
         };
         req.onsuccess = () => {
           this.db = req.result;
+          this.db.onversionchange = () => {
+            this.db?.close();
+            this.db = null;
+          };
           resolve();
+        };
+        req.onblocked = () => {
+          if (typeof onBlocked === "function") onBlocked();
         };
         req.onerror = () => reject(req.error);
       });
@@ -149,12 +159,165 @@
     }
     async clearAll() {
       for (const store of STORES) {
-        if (store === "saves") continue;
+        if (store === "saves" || store === "content_meta") continue;
         await this.clear(store);
       }
     }
+    // Replace every content store in one IndexedDB transaction. A failed write
+    // aborts the transaction and leaves the previously installed content intact.
+    async replaceContent({ maps, transitions, sprites, sounds, spawnPoints, contentId, datasetId = "legacy-import", schemaVersion = 1 }) {
+      if (!this.db) throw new Error("DB not initialized");
+      const stores = ["maps", "transitions", "sprites", "sounds", "spawn_points", "content_meta"];
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(stores, "readwrite");
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("Content replacement failed"));
+        tx.onabort = () => reject(tx.error || new Error("Content replacement transaction aborted"));
+        try {
+          for (const name of stores) tx.objectStore(name).clear();
+          const putAll = (store, records) => {
+            const target = tx.objectStore(store);
+            for (const [key, value] of records) target.put(value, key);
+          };
+          putAll("maps", maps);
+          putAll("transitions", transitions);
+          putAll("sprites", sprites);
+          putAll("sounds", sounds);
+          putAll("spawn_points", spawnPoints);
+          tx.objectStore("content_meta").put({ contentId, datasetId, schemaVersion, installedAt: Date.now() }, "active");
+        } catch (err) {
+          try {
+            tx.abort();
+          } catch {
+          }
+          reject(err);
+        }
+      });
+    }
     async deleteAllSaves() {
       await this.clear("saves");
+    }
+    // Current persistent world mutations are embedded in save snapshots. Keep this
+    // boundary explicit so future World State stores can be cleared without touching Content.
+    async resetWorld() {
+      if (!this.db) throw new Error("DB not initialized");
+      const stores = [.../* @__PURE__ */ new Set([...WORLD_STATE_STORES, "saves"])];
+      if (!stores.length) return;
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(stores, "readwrite");
+        for (const name of stores) tx.objectStore(name).clear();
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("World reset failed"));
+        tx.onabort = () => reject(tx.error || new Error("World reset transaction aborted"));
+      });
+    }
+    // Read the active content identity and rotate the autosave in the same
+    // transaction, so concurrent sessions cannot interleave the backup/write steps.
+    async writeAutoSave(snapshot) {
+      if (!this.db) throw new Error("DB not initialized");
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(["saves", "content_meta"], "readwrite");
+        const saves = tx.objectStore("saves");
+        const meta = tx.objectStore("content_meta");
+        let previous;
+        let activeContent;
+        let savesReady = false;
+        let metaReady = false;
+        let failed = false;
+        const fail = (error) => {
+          if (failed) return;
+          failed = true;
+          reject(error || new Error("Autosave transaction failed"));
+        };
+        const commit = () => {
+          if (!savesReady || !metaReady || failed) return;
+          try {
+            if (previous) saves.put(previous, "auto_save_backup");
+            const record = { ...snapshot, savedAt: Date.now() };
+            if (activeContent?.contentId) record.contentId = activeContent.contentId;
+            else delete record.contentId;
+            saves.put(record, "auto_save");
+          } catch (error) {
+            try {
+              tx.abort();
+            } catch {
+            }
+            fail(error);
+          }
+        };
+        const previousRequest = saves.get("auto_save");
+        previousRequest.onsuccess = () => {
+          previous = previousRequest.result;
+          savesReady = true;
+          commit();
+        };
+        previousRequest.onerror = () => fail(previousRequest.error);
+        const contentRequest = meta.get("active");
+        contentRequest.onsuccess = () => {
+          activeContent = contentRequest.result;
+          metaReady = true;
+          commit();
+        };
+        contentRequest.onerror = () => fail(contentRequest.error);
+        tx.oncomplete = () => {
+          if (!failed) resolve(true);
+        };
+        tx.onerror = () => fail(tx.error);
+        tx.onabort = () => fail(tx.error || new Error("Autosave transaction aborted"));
+      });
+    }
+    async writeManualSave(key, snapshot) {
+      if (!this.db) throw new Error("DB not initialized");
+      return new Promise((resolve, reject) => {
+        const tx = this.db.transaction(["saves", "content_meta"], "readwrite");
+        const saves = tx.objectStore("saves");
+        const meta = tx.objectStore("content_meta");
+        const request = meta.get("active");
+        request.onsuccess = () => {
+          try {
+            const record = { ...snapshot, savedAt: Date.now() };
+            if (request.result?.contentId) record.contentId = request.result.contentId;
+            else delete record.contentId;
+            saves.put(record, key);
+          } catch (error) {
+            try {
+              tx.abort();
+            } catch {
+            }
+            reject(error);
+          }
+        };
+        request.onerror = () => reject(request.error || new Error("Manual save metadata read failed"));
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => reject(tx.error || new Error("Manual save failed"));
+        tx.onabort = () => reject(tx.error || new Error("Manual save transaction aborted"));
+      });
+    }
+    async deleteDatabase({ onBlocked = null } = {}) {
+      if (this.db) {
+        this.db.close();
+        this.db = null;
+      }
+      return new Promise((resolve, reject) => {
+        let settled = false;
+        const request = indexedDB.deleteDatabase(DB_NAME);
+        request.onblocked = () => {
+          if (typeof onBlocked === "function") onBlocked();
+        };
+        request.onsuccess = () => {
+          if (settled) return;
+          settled = true;
+          resolve(true);
+        };
+        request.onerror = () => {
+          if (settled) return;
+          settled = true;
+          reject(request.error || new Error("IndexedDB database deletion failed"));
+        };
+      });
+    }
+    static get settingsKey() {
+      return SETTINGS_KEY;
     }
   }
   const AMMUNITION_TYPES = {
@@ -635,23 +798,35 @@
       this.db = db;
       this.images = /* @__PURE__ */ new Map();
       this.failed = /* @__PURE__ */ new Set();
+      this.objectUrls = /* @__PURE__ */ new Set();
+      this.disposed = false;
+      this.contentGeneration = 0;
     }
     async loadSprite(name) {
-      if (!name || typeof name !== "string") return null;
+      if (this.disposed || !name || typeof name !== "string") return null;
       name = name.trim();
       if (this.images.has(name)) return this.images.get(name);
       if (this.failed.has(name)) return null;
+      const generation = this.contentGeneration;
       try {
         const blob = await this.db.get("sprites", name);
+        if (this.disposed || generation !== this.contentGeneration) return null;
         if (!blob) {
           this.failed.add(name);
           return null;
         }
         const url = URL.createObjectURL(blob);
+        this.objectUrls.add(url);
         const img = new Image();
         img.src = url;
         await new Promise((resolve, reject) => {
           img.onload = () => {
+            if (this.disposed || generation !== this.contentGeneration) {
+              URL.revokeObjectURL(url);
+              this.objectUrls.delete(url);
+              resolve();
+              return;
+            }
             this.images.set(name, img);
             resolve();
           };
@@ -661,9 +836,9 @@
             reject();
           };
         });
-        return this.images.get(name);
+        return generation === this.contentGeneration ? this.images.get(name) : null;
       } catch {
-        this.failed.add(name);
+        if (generation === this.contentGeneration && !this.disposed) this.failed.add(name);
         return null;
       }
     }
@@ -685,6 +860,22 @@
     }
     async loadGlobalMap() {
       return this.loadSprite(GLOBAL_MAP_SPRITE_KEY);
+    }
+    // Drop all resources tied to the previously installed content while keeping
+    // the application-scoped manager reusable for the next session.
+    invalidateContent() {
+      this.contentGeneration++;
+      for (const url of this.objectUrls) URL.revokeObjectURL(url);
+      this.objectUrls.clear();
+      this.images.clear();
+      this.failed.clear();
+    }
+    // AssetManager belongs to the application shell, not an individual game session.
+    // Call only when the whole application is being torn down.
+    dispose() {
+      if (this.disposed) return;
+      this.disposed = true;
+      this.invalidateContent();
     }
   }
   const OBSTACLE_TYPES = {
@@ -811,12 +1002,29 @@
       this.spawnPoints = [];
       this._skippedObstacles = 0;
     }
+    async prepareSector(id) {
+      const staged = new GridSystem(this.db, this.world);
+      staged.sector = await staged.db.get("maps", id);
+      if (!staged.sector) throw new Error("Sector " + id + " not found");
+      staged.transitions = await staged.loadTransitions(id);
+      staged.spawnPoints = await staged.loadSpawnPoints(id);
+      staged.buildOccupancy();
+      return staged;
+    }
+    commitSector(staged) {
+      if (!staged?.sector) throw new Error("Cannot commit an empty sector");
+      this.sector = staged.sector;
+      this.transitions = staged.transitions;
+      this.spawnPoints = staged.spawnPoints;
+      this.occupancy = staged.occupancy;
+      this.obstacleList = staged.obstacleList;
+      this.obstacleAnchors = staged.obstacleAnchors;
+      this._skippedObstacles = staged._skippedObstacles;
+    }
     async loadSector(id) {
-      this.sector = await this.db.get("maps", id);
-      if (!this.sector) throw new Error("Sector " + id + " not found");
-      this.transitions = await this.loadTransitions(id);
-      this.spawnPoints = await this.loadSpawnPoints(id);
-      this.buildOccupancy();
+      const staged = await this.prepareSector(id);
+      this.commitSector(staged);
+      return true;
     }
     async loadTransitions(sectorId) {
       const keys = await this.db.getAllKeys("transitions");
@@ -1202,6 +1410,12 @@
         return [{ ...poi, createdAt: now - age }];
       });
     }
+    replaceSector(sectorId, arr, now = this.world.clock.now()) {
+      for (const [id, poi] of this.pois) {
+        if (poi.sectorId === sectorId) this.pois.delete(id);
+      }
+      for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);
+    }
     deserialize(arr, now = this.world.clock.now()) {
       this.pois.clear();
       for (const poi of this.deserializeList(arr, now)) this.pois.set(poi.id, poi);
@@ -1466,8 +1680,11 @@
   class EventBus {
     constructor() {
       this.listeners = /* @__PURE__ */ new Map();
+      this.disposed = false;
     }
     on(event, handler) {
+      if (this.disposed) return () => {
+      };
       if (!this.listeners.has(event)) this.listeners.set(event, /* @__PURE__ */ new Set());
       this.listeners.get(event).add(handler);
       return () => this.off(event, handler);
@@ -1477,6 +1694,7 @@
       if (set) set.delete(handler);
     }
     emit(event, payload) {
+      if (this.disposed) return;
       const set = this.listeners.get(event);
       if (!set) return;
       for (const handler of set) {
@@ -1486,6 +1704,10 @@
           console.error("[EventBus] handler error:", err);
         }
       }
+    }
+    clear() {
+      this.listeners.clear();
+      this.disposed = true;
     }
   }
   const BASE_STEP_COST = 1;
@@ -5377,6 +5599,16 @@
     "data.caches": "Тайники",
     "data.import": "Загрузить ZIP",
     "data.deleteAll": "Удалить все данные",
+    "data.resetWorld": "Сбросить мир и сохранения",
+    "data.purge": "Полностью удалить данные игры",
+    "data.resetWorldHint": "Сброс удаляет сохранения и состояние прохождения, но сохраняет карты, спрайты и настройки.",
+    "data.purgeHint": "Полное удаление стирает контент игры и настройки этого браузера. Для повторной игры потребуется заново импортировать ZIP.",
+    "data.resetWorldConfirm": "Удалить все сохранения и сбросить текущее прохождение? Установленный контент и настройки останутся.",
+    "data.resetWorldDone": "Мир и сохранения сброшены. Контент и настройки сохранены.",
+    "data.purgeConfirm": "Полностью удалить базу данных игры и настройки этого браузера? Это необратимо.",
+    "data.purgeStarting": "Удаление данных…",
+    "data.purgeBlocked": "Удаление ожидает закрытия других вкладок Subgraphs, использующих эту базу данных…",
+    "data.purgeDone": "Данные удалены. Перезапуск приложения…",
     "data.importConfirm": "Заменить данные? Текущие сохранения могут быть несовместимы.",
     "data.importFull": "Полная замена (удалить старые сохранения)",
     "data.importPartial": "Частичная замена (сохранить совместимые сохранения)",
@@ -5495,8 +5727,13 @@
       this._sectorOperationQueue = Promise.resolve();
       this._sectorOperationCount = 0;
       this._transitionPromise = null;
+      this._deferredEntityEvents = null;
+      this.disposing = false;
+      this.disposed = false;
+      this._disposePromise = null;
     }
     init() {
+      if (this.disposing || this.disposed) return Promise.resolve(false);
       this.cancelPendingRespawn();
       return this._enqueueSectorOperation(() => this._init());
     }
@@ -5507,34 +5744,9 @@
       await this.assets.loadGlobalMap();
       await this.transitionManager.loadAll();
       await this.spawnManager.loadAllSpawnPoints();
-      await this.loadCaches(this.currentSectorId);
       this.spawnPlayer();
       this.spawnInitialBots();
       this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
-    }
-    async loadCaches(sectorId) {
-      const data = await this.db.get("caches", sectorId);
-      if (!data) return;
-      let list = [];
-      if (Array.isArray(data)) list = data;
-      else if (Array.isArray(data.caches)) list = data.caches;
-      for (const cache of list) {
-        if (cache.gx === void 0 || cache.gy === void 0) continue;
-        if (!this.grid.isWalkable(cache.gx, cache.gy, null)) continue;
-        const items = (cache.items || []).map((it) => {
-          if (typeof it === "string") return { id: it };
-          if (it && it.id) return { id: it.id };
-          return null;
-        }).filter(Boolean);
-        if (items.length === 0) continue;
-        this.poiManager.createLoot({
-          sectorId,
-          gx: cache.gx,
-          gy: cache.gy,
-          items
-        });
-      }
-      console.log("[World] caches loaded for sector", sectorId, ":", list.length);
     }
     selectBeltSlot(index) {
       if (!this.player) return;
@@ -5672,7 +5884,7 @@
       const bot = new Entity({ id, type: "bot", gx, gy, profile, world: this });
       this.setupBot(bot, profile);
       this.entities.set(id, bot);
-      this.eventBus.emit("entity:spawned", bot);
+      this.emitEntityEvent("entity:spawned", bot);
       return bot;
     }
     _profileId(profile) {
@@ -5872,7 +6084,7 @@
       } else {
         this.dropBotLoot(entity);
       }
-      this.eventBus.emit("entity:removed", entity);
+      this.emitEntityEvent("entity:removed", entity);
     }
     cancelPendingRespawn() {
       if (this.respawnTimer !== null) {
@@ -6049,16 +6261,33 @@
     handleTransition(tr) {
       return this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
     }
+    emitEntityEvent(type, entity) {
+      if (this._deferredEntityEvents) {
+        this._deferredEntityEvents.push({ type, entity });
+        return;
+      }
+      this.eventBus.emit(type, entity);
+    }
+    flushEntityEvents() {
+      const events = this._deferredEntityEvents || [];
+      this._deferredEntityEvents = null;
+      for (const { type, entity } of events) this.eventBus.emit(type, entity);
+    }
+    discardEntityEvents() {
+      this._deferredEntityEvents = null;
+    }
     _enqueueSectorOperation(operation) {
+      if (this.disposing || this.disposed) return Promise.resolve(false);
       this._sectorOperationCount++;
       this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
       const result = this._sectorOperationQueue.then(operation, operation);
-      this._sectorOperationQueue = result.catch(() => {
-      });
-      return result.finally(() => {
+      const tracked = result.finally(() => {
         this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
         this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
       });
+      this._sectorOperationQueue = tracked.catch(() => {
+      });
+      return tracked;
     }
     whenSectorStable() {
       return this._sectorOperationQueue;
@@ -6089,30 +6318,79 @@
       return tracked;
     }
     async _performSectorTransition(targetSectorId, entryGx, entryGy) {
-      this.saveSectorState(this.currentSectorId);
-      for (const [id, e] of Array.from(this.entities)) {
-        if (e.isPlayer) continue;
-        this.entities.delete(id);
-        this.eventBus.emit("entity:removed", e);
+      const stagedGrid = await this.grid.prepareSector(targetSectorId);
+      await this.assets.preloadLevel(stagedGrid.sector);
+      const previous = {
+        currentSectorId: this.currentSectorId,
+        grid: {
+          sector: this.grid.sector,
+          transitions: this.grid.transitions,
+          spawnPoints: this.grid.spawnPoints,
+          occupancy: this.grid.occupancy,
+          obstacleList: this.grid.obstacleList,
+          obstacleAnchors: this.grid.obstacleAnchors,
+          skippedObstacles: this.grid._skippedObstacles
+        },
+        entities: new Map(this.entities),
+        sectorStates: new Map(this.sectorStates),
+        pois: new Map(this.poiManager.pois),
+        poiNextId: this.poiManager.nextId,
+        player: this.player ? { gx: this.player.gx, gy: this.player.gy, moveCooldown: this.player.moveCooldown } : null,
+        nextEntityId: this._nextEntityId,
+        selectedBeltSlot: this.selectedBeltSlot,
+        smokeClouds: this.smokeClouds,
+        camera: { x: this.camera.x, y: this.camera.y },
+        groups: new Map(this.groupManager?.groups || []),
+        botToGroup: new Map(this.groupManager?.botToGroup || [])
+      };
+      this._deferredEntityEvents = [];
+      try {
+        this.saveSectorState(previous.currentSectorId);
+        for (const [id, entity] of Array.from(this.entities)) {
+          if (entity.isPlayer) continue;
+          this.entities.delete(id);
+          this.emitEntityEvent("entity:removed", entity);
+        }
+        this.grid.commitSector(stagedGrid);
+        this.currentSectorId = targetSectorId;
+        this.player.gx = entryGx;
+        this.player.gy = entryGy;
+        this.player.moveCooldown = 0.15;
+        this.selectedBeltSlot = null;
+        this.restoreSectorState(targetSectorId);
+        if (this.aliveBotCount() === 0) this.spawnInitialBotsForSector(targetSectorId);
+        this.smokeClouds = this.smokeClouds.filter((smoke) => smoke.sectorId === targetSectorId);
+        if (this.groupManager) {
+          this.groupManager.groups.clear();
+          this.groupManager.botToGroup.clear();
+        }
+        this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
+      } catch (err) {
+        this.currentSectorId = previous.currentSectorId;
+        this.grid.commitSector({
+          ...previous.grid,
+          _skippedObstacles: previous.grid.skippedObstacles
+        });
+        this.entities = previous.entities;
+        this.sectorStates = previous.sectorStates;
+        this.poiManager.pois = previous.pois;
+        this.poiManager.nextId = previous.poiNextId;
+        if (this.player && previous.player) Object.assign(this.player, previous.player);
+        this._nextEntityId = previous.nextEntityId;
+        this.selectedBeltSlot = previous.selectedBeltSlot;
+        this.smokeClouds = previous.smokeClouds;
+        this.camera.x = previous.camera.x;
+        this.camera.y = previous.camera.y;
+        if (this.groupManager) {
+          this.groupManager.groups = previous.groups;
+          this.groupManager.botToGroup = previous.botToGroup;
+        }
+        this.discardEntityEvents();
+        throw err;
       }
       this.clearTransientCombatState();
-      this.smokeClouds = this.smokeClouds.filter((s) => s.sectorId === targetSectorId);
-      this.currentSectorId = targetSectorId;
-      await this.grid.loadSector(targetSectorId);
-      await this.assets.preloadLevel(this.grid.sector);
-      this.player.gx = entryGx;
-      this.player.gy = entryGy;
-      this.player.moveCooldown = 0.15;
-      this.selectedBeltSlot = null;
+      this.flushEntityEvents();
       this.eventBus.emit("belt:selection", null);
-      this.restoreSectorState(targetSectorId);
-      if (this.aliveBotCount() === 0) this.spawnInitialBotsForSector(targetSectorId);
-      await this.loadCaches(targetSectorId);
-      if (this.groupManager) {
-        this.groupManager.groups.clear();
-        this.groupManager.botToGroup.clear();
-      }
-      this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
       this.eventBus.emit("hud:message", t("msg.entered", { name: this.grid.sector.name || targetSectorId }));
       this.eventBus.emit("sector:changed", targetSectorId);
     }
@@ -6172,7 +6450,7 @@
     restoreSectorState(sectorId) {
       const saved = this.sectorStates.get(sectorId);
       if (!saved) return;
-      this.poiManager.deserialize((saved.pois || []).filter((p) => p.sectorId === sectorId));
+      this.poiManager.replaceSector(sectorId, saved.pois || []);
       const pendingBots = [];
       for (const b of saved.bots) {
         const profile = BOT_PROFILES[b.profileId] || BOT_PROFILES.assault;
@@ -6201,7 +6479,7 @@
           bot.botBrain.deserializeState(b.brainState);
         }
         this.entities.set(bot.id, bot);
-        this.eventBus.emit("entity:spawned", bot);
+        this.emitEntityEvent("entity:spawned", bot);
       }
       if (pendingBots.length > 0) {
         this.sectorStates.set(sectorId, { bots: pendingBots, pois: saved.pois || [] });
@@ -6210,6 +6488,7 @@
       }
     }
     update(dt, now) {
+      if (this.disposing || this.disposed) return;
       if (this._sectorOperationCount > 0 || this._transitionPromise) return;
       if (!this.player || !this.grid.sector) return;
       this.taskQueue.update(now);
@@ -6246,7 +6525,39 @@
       if (now - this.lastRemoteTick < WORLD_SIM.REMOTE_INTERVAL_MS) return;
       this.lastRemoteTick = now;
     }
+    dispose() {
+      if (this._disposePromise) return this._disposePromise;
+      if (this.disposed) return Promise.resolve();
+      this.disposing = true;
+      this.cancelPendingRespawn();
+      this._disposePromise = (async () => {
+        await this.whenSectorStable();
+        this.clearTransientCombatState();
+        for (const entity of this.entities.values()) {
+          entity.botBrain?.dispose?.();
+          entity.destroy?.();
+        }
+        this.entities.clear();
+        this.player = null;
+        this.smokeClouds = [];
+        this.poiManager?.pois?.clear();
+        this.groupManager?.groups?.clear();
+        this.groupManager?.botToGroup?.clear();
+        this.radioManager?.dispose?.();
+        this.spawnManager?.dispose?.();
+        this.inactiveSectors.clear();
+        this.sectorStates.clear();
+        this.grid.sector = null;
+        this.ui = null;
+        this.eventBus.clear();
+        this.game = null;
+        this.disposed = true;
+        this.disposing = false;
+      })();
+      return this._disposePromise;
+    }
     serialize() {
+      if (this.disposing || this.disposed) throw new Error("World is being disposed");
       const sectorStates = [];
       for (const [sectorId, s] of this.sectorStates.entries()) {
         sectorStates.push({
@@ -6305,49 +6616,128 @@
       return this._enqueueSectorOperation(() => this._deserialize(data));
     }
     async _deserialize(data) {
-      this.clearTransientCombatState();
-      this._nextEntityId = data.nextEntityId || 1;
-      this.currentSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
-      await this.grid.loadSector(this.currentSectorId);
-      await this.assets.preloadLevel(this.grid.sector);
-      const p = data.player;
-      if (p && this.player) {
-        this.player.hp = p.hp;
-        this.player.stats = Stats.deserialize(p.stats);
-        this.player.inventory = Inventory.deserialize(p.inventory);
-        this.player.gx = p.gx;
-        this.player.gy = p.gy;
-        this.player.activeWeaponSlot = p.activeWeaponSlot;
-        this.player.currentWeaponId = p.currentWeaponId;
-        this.player.currentAmmo = p.currentAmmo;
-        this.player.weaponAmmo = p.weaponAmmo ? { ...p.weaponAmmo } : {};
-        if (!p.weaponAmmo && p.currentWeaponId) this.player.weaponAmmo[p.currentWeaponId] = p.currentAmmo;
-        this.player.facingAngle = p.facingAngle;
-        this.player.xp = p.xp;
-        this.player.level = p.level;
-        this.player.pointsAvailable = p.pointsAvailable;
-      }
-      this.selectedBeltSlot = data.selectedBeltSlot || null;
-      this.entities.clear();
-      if (this.player) this.entities.set(this.player.id, this.player);
-      this.sectorStates.clear();
-      for (const s of data.sectorStates || []) {
-        this.sectorStates.set(s.sectorId, { bots: s.bots, pois: this.poiManager.deserializeList(s.pois) });
+      const targetSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
+      const stagedGrid = await this.grid.prepareSector(targetSectorId);
+      await this.assets.preloadLevel(stagedGrid.sector);
+      const savedPlayer = data.player ? {
+        hp: data.player.hp,
+        stats: Stats.deserialize(data.player.stats),
+        inventory: Inventory.deserialize(data.player.inventory),
+        gx: data.player.gx,
+        gy: data.player.gy,
+        activeWeaponSlot: data.player.activeWeaponSlot,
+        currentWeaponId: data.player.currentWeaponId,
+        currentAmmo: data.player.currentAmmo,
+        weaponAmmo: data.player.weaponAmmo ? { ...data.player.weaponAmmo } : {},
+        facingAngle: data.player.facingAngle,
+        xp: data.player.xp,
+        level: data.player.level,
+        pointsAvailable: data.player.pointsAvailable
+      } : null;
+      const stagedPoiManager = new POIManager(this);
+      stagedPoiManager.deserialize(data.allPois || []);
+      const stagedSectorStates = /* @__PURE__ */ new Map();
+      for (const state of data.sectorStates || []) {
+        stagedSectorStates.set(state.sectorId, {
+          bots: state.bots || [],
+          pois: stagedPoiManager.deserializeList(state.pois)
+        });
       }
       if (data.currentSectorState) {
-        const cs = data.currentSectorState;
-        this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: this.poiManager.deserializeList(cs.pois) });
+        const state = data.currentSectorState;
+        stagedSectorStates.set(state.sectorId, {
+          bots: state.bots || [],
+          pois: stagedPoiManager.deserializeList(state.pois)
+        });
       }
-      this.poiManager.deserialize(data.allPois || []);
-      this.restoreSmokeClouds(data.smokeClouds || []);
-      this.restoreSectorState(this.currentSectorId);
-      if (this.groupManager) {
-        this.groupManager.groups.clear();
-        this.groupManager.botToGroup.clear();
+      const playerFields = this.player ? {
+        hp: this.player.hp,
+        stats: this.player.stats,
+        inventory: this.player.inventory,
+        gx: this.player.gx,
+        gy: this.player.gy,
+        activeWeaponSlot: this.player.activeWeaponSlot,
+        currentWeaponId: this.player.currentWeaponId,
+        currentAmmo: this.player.currentAmmo,
+        weaponAmmo: this.player.weaponAmmo,
+        facingAngle: this.player.facingAngle,
+        xp: this.player.xp,
+        level: this.player.level,
+        pointsAvailable: this.player.pointsAvailable,
+        currentBurstId: this.player.currentBurstId,
+        reloadToken: this.player.reloadToken,
+        isReloading: this.player.isReloading,
+        reloadEndTime: this.player.reloadEndTime
+      } : null;
+      const previous = {
+        currentSectorId: this.currentSectorId,
+        grid: {
+          sector: this.grid.sector,
+          transitions: this.grid.transitions,
+          spawnPoints: this.grid.spawnPoints,
+          occupancy: this.grid.occupancy,
+          obstacleList: this.grid.obstacleList,
+          obstacleAnchors: this.grid.obstacleAnchors,
+          skippedObstacles: this.grid._skippedObstacles
+        },
+        entities: new Map(this.entities),
+        sectorStates: new Map(this.sectorStates),
+        pois: new Map(this.poiManager.pois),
+        poiNextId: this.poiManager.nextId,
+        playerFields,
+        smokeClouds: this.smokeClouds,
+        selectedBeltSlot: this.selectedBeltSlot,
+        nextEntityId: this._nextEntityId,
+        camera: { x: this.camera.x, y: this.camera.y },
+        groups: new Map(this.groupManager?.groups || []),
+        botToGroup: new Map(this.groupManager?.botToGroup || [])
+      };
+      this._deferredEntityEvents = [];
+      try {
+        this.grid.commitSector(stagedGrid);
+        this.currentSectorId = targetSectorId;
+        if (savedPlayer && this.player) Object.assign(this.player, savedPlayer);
+        this.selectedBeltSlot = data.selectedBeltSlot || null;
+        for (const entity of this.entities.values()) {
+          if (!entity.isPlayer) this.emitEntityEvent("entity:removed", entity);
+        }
+        this.entities.clear();
+        if (this.player) this.entities.set(this.player.id, this.player);
+        this.sectorStates = stagedSectorStates;
+        this.poiManager.pois = stagedPoiManager.pois;
+        this.poiManager.nextId = stagedPoiManager.nextId;
+        this._nextEntityId = data.nextEntityId || 1;
+        this.restoreSmokeClouds(data.smokeClouds || []);
+        this.restoreSectorState(this.currentSectorId);
+        if (this.groupManager) {
+          this.groupManager.groups.clear();
+          this.groupManager.botToGroup.clear();
+        }
+        if (this.grid.sector && this.player) {
+          this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
+        }
+      } catch (err) {
+        this.currentSectorId = previous.currentSectorId;
+        this.grid.commitSector({ ...previous.grid, _skippedObstacles: previous.grid.skippedObstacles });
+        this.entities = previous.entities;
+        this.sectorStates = previous.sectorStates;
+        this.poiManager.pois = previous.pois;
+        this.poiManager.nextId = previous.poiNextId;
+        if (this.player && previous.playerFields) Object.assign(this.player, previous.playerFields);
+        this.smokeClouds = previous.smokeClouds;
+        this.selectedBeltSlot = previous.selectedBeltSlot;
+        this._nextEntityId = previous.nextEntityId;
+        this.camera.x = previous.camera.x;
+        this.camera.y = previous.camera.y;
+        if (this.groupManager) {
+          this.groupManager.groups = previous.groups;
+          this.groupManager.botToGroup = previous.botToGroup;
+        }
+        this.discardEntityEvents();
+        throw err;
       }
-      if (this.grid.sector) {
-        this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
-      }
+      this.clearTransientCombatState();
+      this.flushEntityEvents();
     }
   }
   class InputSystem {
@@ -6515,6 +6905,8 @@
       this.lastUpdate = 0;
       this.beltSlots = [];
       this.messages = [];
+      this.unsubscribers = [];
+      this.destroyed = false;
     }
     mount(parent) {
       this.container = document.createElement("div");
@@ -6522,7 +6914,7 @@
       this.container.style.cssText = "display:flex;flex-direction:column;gap:8px;font-family:monospace;font-size:12px;color:#eee;";
       parent.appendChild(this.container);
       this.build();
-      this.world.eventBus.on("belt:selection", (index) => this.updateBeltSelection(index));
+      this.unsubscribers.push(this.world.eventBus.on("belt:selection", (index) => this.updateBeltSelection(index)));
     }
     build() {
       this.container.innerHTML = `
@@ -6578,7 +6970,7 @@
     `;
       this.refreshElements();
       this.buildBeltSlots();
-      this.world.eventBus.on("hud:message", (msg) => this.setMessage(msg));
+      this.unsubscribers.push(this.world.eventBus.on("hud:message", (msg) => this.setMessage(msg)));
     }
     buildBeltSlots() {
       const container = this.container.querySelector("#hud-belt-slots");
@@ -6706,6 +7098,7 @@
       this.updateBeltSlots();
     }
     setMessage(msg) {
+      if (this.destroyed) return;
       if (!this.elements.message) return;
       this.elements.message.textContent = msg;
       clearTimeout(this._msgTimer);
@@ -6713,12 +7106,24 @@
         if (this.elements.message) this.elements.message.textContent = t("common.ready");
       }, 3e3);
     }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      clearTimeout(this._msgTimer);
+      for (const off of this.unsubscribers) off();
+      this.unsubscribers = [];
+      this.container?.remove();
+      this.elements = {};
+      this.beltSlots = [];
+    }
   }
   class InventoryUI {
     constructor(world) {
       this.world = world;
       this.container = null;
       this.visible = false;
+      this.unsubscribers = [];
+      this.destroyed = false;
     }
     mount() {
       this.container = document.createElement("div");
@@ -6729,17 +7134,19 @@
       padding:16px;z-index:1000;display:none;color:#eee;font-family:monospace;font-size:12px;
       max-height:80vh;overflow-y:auto;
     `;
-      document.body.appendChild(this.container);
-      this.world.eventBus.on("belt:selection", () => {
-        if (this.visible) this.render();
-      });
+      (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
+      this.unsubscribers.push(this.world.eventBus.on("belt:selection", () => {
+        if (this.visible && !this.destroyed) this.render();
+      }));
     }
     toggle() {
+      if (this.destroyed || !this.container) return;
       this.visible = !this.visible;
       this.container.style.display = this.visible ? "block" : "none";
       if (this.visible) this.render();
     }
     render() {
+      if (this.destroyed || !this.container || !this.world.player) return;
       const inv = this.world.player.inventory;
       const selected = this.world.selectedBeltSlot;
       const slotsHtml = Object.entries(inv.slots).map(([slot, item]) => {
@@ -6798,6 +7205,13 @@
         };
       });
     }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      for (const off of this.unsubscribers) off();
+      this.unsubscribers = [];
+      this.container?.remove();
+    }
   }
   class Minimap {
     constructor(world) {
@@ -6826,6 +7240,11 @@
     }
     toggle() {
       this.setVisible(!this.visible);
+    }
+    destroy() {
+      this.container?.remove();
+      this.container = null;
+      this.canvas = null;
     }
     draw() {
       if (!this.visible || !this.canvas) return;
@@ -6901,6 +7320,11 @@
     toggle() {
       this.setVisible(!this.visible);
     }
+    destroy() {
+      this.container?.remove();
+      this.container = null;
+      this.canvas = null;
+    }
     draw() {
       if (!this.visible || !this.canvas) return;
       const ctx = this.canvas.getContext("2d");
@@ -6955,6 +7379,9 @@
       this.saveManager = saveManager;
       this.container = null;
       this.visible = false;
+      this.savesVisible = false;
+      this.destroyed = false;
+      this.renderGeneration = 0;
     }
     mount() {
       this.container = document.createElement("div");
@@ -6965,7 +7392,7 @@
       padding:24px;z-index:1002;display:none;color:#eee;font-family:monospace;
       min-width:360px;
     `;
-      document.body.appendChild(this.container);
+      (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
     }
     toggle() {
       if (this.visible) {
@@ -6975,20 +7402,27 @@
       }
     }
     show({ pause = true } = {}) {
+      if (this.destroyed || !this.container) return false;
       if (this.visible) return false;
       this.visible = true;
+      this.savesVisible = false;
       this.container.style.display = "block";
       if (pause) this.world.game?.pause("menu");
       this.render();
       return true;
     }
     hide({ resume = false } = {}) {
+      if (this.destroyed || !this.container) return;
       this.visible = false;
+      this.savesVisible = false;
       this.container.style.display = "none";
       if (resume) this.world.game?.resume();
     }
     async render() {
+      if (this.destroyed || !this.container) return;
+      const generation = ++this.renderGeneration;
       const saves = await this.saveManager.listSaves();
+      if (this.destroyed || generation !== this.renderGeneration || !this.container) return;
       const saveRow = (label, data, key) => {
         const when = data ? new Date(data.savedAt).toLocaleString() : "—";
         return `
@@ -7009,7 +7443,6 @@
       this.container.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
         <h2 style="margin:0;">${t("menu.title")}</h2>
-        <button id="menu-data" title="${t("menu.data")}" style="background:none;border:none;color:#888;font-size:16px;cursor:pointer;">ⓘ</button>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;">
         <button data-action="resume" style="padding:8px;background:#2e7d32;color:#fff;border:none;cursor:pointer;">${t("common.close")}</button>
@@ -7024,49 +7457,69 @@
         ${manualRows}
       </div>
     `;
-      this.container.querySelector("#menu-data").onclick = () => {
-        this.hide();
-        this.world.ui.dataScreen.toggle();
-      };
+      const savesPanel = this.container.querySelector("#menu-saves");
+      if (savesPanel) savesPanel.style.display = this.savesVisible ? "block" : "none";
       this.container.querySelectorAll("button[data-action]").forEach((btn) => {
         btn.onclick = () => this.handle(btn.dataset.action);
       });
       this.container.querySelectorAll("button[data-save]").forEach((btn) => {
         btn.onclick = async () => {
+          if (this.destroyed || this.world.game?.state === "STOPPING") return;
           await this.saveManager.saveManual(Number(btn.dataset.save));
-          await this.render();
+          if (!this.destroyed) await this.render();
         };
       });
       this.container.querySelectorAll("button[data-load]").forEach((btn) => {
         btn.onclick = async () => {
+          if (this.destroyed || this.world.game?.state === "STOPPING") return;
           const key = btn.dataset.load;
           if (key === "auto_save") await this.saveManager.loadAuto();
           else if (key === "auto_save_backup") await this.saveManager.loadAutoBackup();
           else if (key.startsWith("manual_save_")) await this.saveManager.loadManual(Number(key.split("_").pop()));
+          if (this.destroyed) return;
           this.toggle();
           this.world.eventBus.emit("hud:message", t("save.loaded"));
         };
       });
       this.container.querySelectorAll("button[data-del]").forEach((btn) => {
         btn.onclick = async () => {
+          if (this.destroyed || this.world.game?.state === "STOPPING") return;
           if (!confirm(t("save.deleteConfirm"))) return;
           await this.saveManager.deleteSave(btn.dataset.del);
-          await this.render();
+          if (!this.destroyed) await this.render();
         };
       });
     }
     async handle(action) {
+      if (this.destroyed || this.world.game?.state === "STOPPING") return;
       if (action === "resume") this.hide({ resume: true });
       else if (action === "quit") {
-        await this.saveManager.saveManual(1);
-        this.world.eventBus.emit("hud:message", t("save.saved"));
+        const button = this.container?.querySelector('button[data-action="quit"]');
+        if (button) button.disabled = true;
+        try {
+          const ok = await this.world.game?.quit();
+          if (ok === false && !this.destroyed) this.world.eventBus.emit("hud:message", "Не удалось завершить игру: сохранение не выполнено");
+        } catch (err) {
+          console.error("[Menu] Quit failed:", err);
+          if (!this.destroyed) this.world.eventBus.emit("hud:message", "Не удалось завершить игру. Подробности в консоли.");
+        } finally {
+          if (!this.destroyed && button?.isConnected) button.disabled = false;
+        }
       } else if (action === "settings") {
         this.hide();
         this.world.ui.settings.toggle();
       } else if (action === "saves") {
+        this.savesVisible = !this.savesVisible;
         const el = this.container.querySelector("#menu-saves");
-        el.style.display = el.style.display === "none" ? "block" : "none";
+        if (el) el.style.display = this.savesVisible ? "block" : "none";
       }
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.renderGeneration++;
+      this.container?.remove();
+      this.container = null;
     }
   }
   const KEY_LABEL_MAP = {
@@ -7094,6 +7547,8 @@
       this.container = null;
       this.visible = false;
       this.rebindingAction = null;
+      this.rebindHandler = null;
+      this.destroyed = false;
     }
     mount() {
       this.container = document.createElement("div");
@@ -7104,14 +7559,16 @@
       padding:20px;z-index:1003;display:none;color:#eee;font-family:monospace;font-size:13px;
       max-height:80vh;overflow-y:auto;min-width:400px;
     `;
-      document.body.appendChild(this.container);
+      (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
     }
     toggle() {
+      if (this.destroyed || !this.container) return;
       this.visible = !this.visible;
       this.container.style.display = this.visible ? "block" : "none";
       if (this.visible) this.render();
     }
     render() {
+      if (this.destroyed || !this.container) return;
       const s = this.settings;
       const keysHtml = Object.keys(GAME_KEYS).map((action) => {
         const code = this.input.keyBindings[action] || GAME_KEYS[action];
@@ -7179,11 +7636,15 @@
         this.input.rebind(action, e.code);
         this.rebindingAction = null;
         window.removeEventListener("keydown", handler, true);
+        this.rebindHandler = null;
         this.render();
       };
+      if (this.rebindHandler) window.removeEventListener("keydown", this.rebindHandler, true);
+      this.rebindHandler = handler;
       window.addEventListener("keydown", handler, true);
     }
     saveAndClose() {
+      if (this.destroyed || !this.container) return;
       const showMinimap = this.container.querySelector("#set-minimap").checked;
       const showGlobalMap = this.container.querySelector("#set-global-map").checked;
       const debug = this.container.querySelector("#set-debug").checked;
@@ -7203,6 +7664,14 @@
       }
       this.toggle();
       if (this.world.ui.menu && !this.world.ui.menu.visible) this.world.ui.menu.toggle();
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      if (this.rebindHandler) window.removeEventListener("keydown", this.rebindHandler, true);
+      this.rebindHandler = null;
+      this.container?.remove();
+      this.container = null;
     }
   }
   class SettingsStore {
@@ -7235,195 +7704,6 @@
       }
     }
   }
-  class DataScreen {
-    constructor(world, db, saveManager) {
-      this.world = world;
-      this.db = db;
-      this.saveManager = saveManager;
-      this.container = null;
-      this.visible = false;
-      this.stats = null;
-      this.onAfterImport = null;
-    }
-    mount() {
-      this.container = document.createElement("div");
-      this.container.id = "data-screen";
-      this.container.style.cssText = `
-      position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
-      background:rgba(0,0,0,0.95);border:2px solid #555;border-radius:8px;
-      padding:20px;z-index:1003;display:none;color:#eee;font-family:monospace;
-      font-size:13px;max-width:500px;width:100%;
-    `;
-      document.body.appendChild(this.container);
-    }
-    async toggle() {
-      this.visible = !this.visible;
-      this.container.style.display = this.visible ? "block" : "none";
-      if (this.visible) await this.render();
-    }
-    async collectStats() {
-      return {
-        maps: (await this.db.getAllKeys("maps")).length,
-        transitions: (await this.db.getAllKeys("transitions")).length,
-        sprites: (await this.db.getAllKeys("sprites")).length,
-        sounds: (await this.db.getAllKeys("sounds")).length,
-        spawnPoints: (await this.db.getAllKeys("spawn_points")).length,
-        caches: (await this.db.getAllKeys("caches")).length,
-        saves: (await this.db.getAllKeys("saves")).length
-      };
-    }
-    async render() {
-      this.stats = await this.collectStats();
-      const s = this.stats;
-      const hasData = s.maps > 0 && s.sprites > 0;
-      this.container.innerHTML = `
-      <h3 style="margin-top:0;">${t("data.title")}</h3>
-      <div style="margin-bottom:12px;padding:8px;background:#1a1a1a;border-radius:4px;">
-        <div>${t("data.maps")}: ${s.maps}</div>
-        <div>${t("data.transitions")}: ${s.transitions}</div>
-        <div>${t("data.sprites")}: ${s.sprites}</div>
-        <div>${t("data.sounds")}: ${s.sounds}</div>
-        <div>${t("data.spawnPoints")}: ${s.spawnPoints}</div>
-        <div>${t("data.caches")}: ${s.caches}</div>
-        <div>${t("save.title")}: ${s.saves}</div>
-      </div>
-      ${!hasData ? `<div style="color:#ff9800;margin-bottom:12px;">${t("data.noData")}</div>` : ""}
-      <div style="display:flex;flex-direction:column;gap:8px;">
-        <button id="data-import" style="padding:8px;background:#1565c0;color:#fff;border:none;cursor:pointer;">
-          ${t("data.import")}
-        </button>
-        <button id="data-delete" style="padding:8px;background:#b71c1c;color:#fff;border:none;cursor:pointer;">
-          ${t("data.deleteAll")}
-        </button>
-        <button id="data-back" style="padding:8px;background:#555;color:#fff;border:none;cursor:pointer;">
-          ${t("settings.back")}
-        </button>
-      </div>
-    `;
-      this.container.querySelector("#data-back").onclick = async () => {
-        await this.toggle();
-        if (this.world.ui.menu && !this.world.ui.menu.visible) this.world.ui.menu.show();
-      };
-      this.container.querySelector("#data-import").onclick = () => this.openImportDialog();
-      this.container.querySelector("#data-delete").onclick = () => this.handleDeleteAll();
-    }
-    openImportDialog() {
-      const input = document.createElement("input");
-      input.type = "file";
-      input.accept = ".zip";
-      input.style.display = "none";
-      document.body.appendChild(input);
-      input.onchange = async (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-        await this.importZip(file);
-        input.remove();
-      };
-      input.click();
-    }
-    async importZip(file) {
-      const hasData = this.stats && this.stats.maps > 0;
-      if (hasData) {
-        const ok = confirm(t("data.importConfirm"));
-        if (!ok) return;
-      }
-      const script = document.createElement("script");
-      script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
-      await new Promise((resolve) => {
-        if (window.JSZip) return resolve();
-        script.onload = resolve;
-        document.head.appendChild(script);
-      });
-      const JSZip = window.JSZip;
-      const zip = await JSZip.loadAsync(file);
-      if (hasData) {
-        await this.db.clearAll();
-      }
-      await this.importMaps(zip);
-      await this.importTransitions(zip);
-      await this.importSprites(zip);
-      await this.importSounds(zip);
-      await this.importSpawnPoints(zip);
-      await this.importCaches(zip);
-      await this.importGlobalLayout(zip);
-      alert(t("data.imported"));
-      await this.render();
-      this.world.eventBus.emit("hud:message", t("data.imported"));
-      if (typeof this.onAfterImport === "function") this.onAfterImport();
-    }
-    async importMaps(zip) {
-      const f = Object.values(zip.files).find((x) => x.name.endsWith("sector_maps.json"));
-      if (!f) return;
-      const json = JSON.parse(await f.async("string"));
-      const maps = json.sector_maps || json;
-      for (const id in maps) await this.db.put("maps", Number(id), maps[id]);
-    }
-    async importTransitions(zip) {
-      const f = Object.values(zip.files).find((x) => x.name.endsWith("transitions.json"));
-      if (!f) return;
-      const json = JSON.parse(await f.async("string"));
-      const list = json.transitions || [];
-      for (const tr of list) {
-        const key = `${tr.from.sectorId}|${tr.from.gx}|${tr.from.gy}`;
-        await this.db.put("transitions", key, tr);
-      }
-    }
-    async importSprites(zip) {
-      for (const file of Object.values(zip.files)) {
-        if (file.dir || !file.name.includes("/sprites/")) continue;
-        const blob = await file.async("blob");
-        const name = file.name.split("/").pop().split(".")[0];
-        await this.db.put("sprites", name, blob);
-      }
-    }
-    async importSounds(zip) {
-      for (const file of Object.values(zip.files)) {
-        if (file.dir || !file.name.includes("/sounds/")) continue;
-        const blob = await file.async("blob");
-        const name = file.name.split("/").pop().split(".")[0];
-        await this.db.put("sounds", name, blob);
-      }
-    }
-    async importSpawnPoints(zip) {
-      const f = Object.values(zip.files).find((x) => x.name.endsWith("spawn_points.json"));
-      if (!f) return;
-      const json = JSON.parse(await f.async("string"));
-      const list = json.spawn_points || json;
-      if (Array.isArray(list)) {
-        for (const p of list) {
-          if (p.sectorId !== void 0) await this.db.put("spawn_points", p.sectorId, { points: [p] });
-        }
-      } else {
-        for (const id in list) await this.db.put("spawn_points", Number(id), list[id]);
-      }
-    }
-    async importCaches(zip) {
-      const f = Object.values(zip.files).find((x) => x.name.endsWith("caches.json"));
-      if (!f) return;
-      const json = JSON.parse(await f.async("string"));
-      const list = json.caches || json;
-      if (Array.isArray(list)) {
-        for (const c of list) {
-          if (c.sectorId !== void 0) await this.db.put("caches", c.sectorId, c);
-        }
-      } else {
-        for (const id in list) await this.db.put("caches", Number(id), list[id]);
-      }
-    }
-    async importGlobalLayout(zip) {
-      const f = Object.values(zip.files).find((x) => x.name.endsWith("global_layout.json"));
-      if (!f) return;
-      const json = JSON.parse(await f.async("string"));
-      await this.db.put("global_layout", "layout", json);
-    }
-    async handleDeleteAll() {
-      const ok = confirm(t("data.deleteConfirm"));
-      if (!ok) return;
-      await this.saveManager.deleteAllGameData();
-      alert(t("common.ok"));
-      await this.render();
-    }
-  }
   const INTENT_COLORS = {
     [INTENT.PATROL]: "#888888",
     [INTENT.HOLD]: "#00ccff",
@@ -7448,6 +7728,8 @@
       this.radioLog = [];
       this.botBubbles = /* @__PURE__ */ new Map();
       this.showBotBubbles = true;
+      this.unsubscribers = [];
+      this.destroyed = false;
       this.mount();
     }
     mount() {
@@ -7473,21 +7755,37 @@
       <hr style="margin:4px 0;border-color:#333;">
       <div id="debug-radio-log" style="font-size:10px;color:#aaa;max-height:100px;overflow-y:auto;"></div>
     `;
-      document.body.appendChild(this.panel);
+      (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.panel);
       const bubbleToggle = this.panel.querySelector("#debug-bubbles-toggle");
-      if (bubbleToggle) bubbleToggle.addEventListener("change", () => {
+      this.onBubbleToggle = () => {
         this.showBotBubbles = bubbleToggle.checked;
         this.updateBotBubbles();
-      });
-      this.container.addEventListener("mousemove", (e) => {
+      };
+      if (bubbleToggle) bubbleToggle.addEventListener("change", this.onBubbleToggle);
+      this.onMouseMove = (e) => {
         if (!this.enabled) return;
         const rect = this.container.getBoundingClientRect();
         this.mouseX = Math.floor((e.clientX - rect.left) / CELL_SIZE + this.world.camera.x);
         this.mouseY = Math.floor((e.clientY - rect.top) / CELL_SIZE + this.world.camera.y);
-      });
-      this.world.eventBus.on("bot:radio", (msg) => this.logRadio(msg));
+      };
+      this.container.addEventListener("mousemove", this.onMouseMove);
+      this.unsubscribers.push(this.world.eventBus.on("bot:radio", (msg) => this.logRadio(msg)));
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      for (const off of this.unsubscribers) off();
+      this.unsubscribers = [];
+      const toggle = this.panel?.querySelector("#debug-bubbles-toggle");
+      if (toggle && this.onBubbleToggle) toggle.removeEventListener("change", this.onBubbleToggle);
+      this.container?.removeEventListener("mousemove", this.onMouseMove);
+      for (const bubble of this.botBubbles.values()) bubble.remove();
+      this.botBubbles.clear();
+      this.canvas?.remove();
+      this.panel?.remove();
     }
     logRadio(msg) {
+      if (this.destroyed) return;
       const time = (/* @__PURE__ */ new Date()).toLocaleTimeString();
       this.radioLog.unshift(`[${time}] ${msg.name}: ${msg.type}`);
       if (this.radioLog.length > 10) this.radioLog.pop();
@@ -7509,7 +7807,7 @@
       return this.enabled;
     }
     redraw() {
-      if (!this.enabled) return;
+      if (this.destroyed || !this.enabled) return;
       const now = performance.now();
       if (now - this.lastRedraw < 100) return;
       this.lastRedraw = now;
@@ -7754,12 +8052,18 @@
       this.sprites = /* @__PURE__ */ new Map();
       this.projectileSprites = /* @__PURE__ */ new Map();
       this.smokeElements = /* @__PURE__ */ new Map();
-      this.world.eventBus.on("entity:spawned", (e) => this.createEntitySprite(e));
-      this.world.eventBus.on("entity:removed", (e) => this.destroyEntitySprite(e));
-      this.world.eventBus.on("fx:hit", (fx) => this.spawnHitFx(fx));
-      this.world.eventBus.on("fx:explosion", (fx) => this.spawnExplosionFx(fx));
+      this.unsubscribers = [];
+      this.fxTimers = /* @__PURE__ */ new Set();
+      this.destroyed = false;
+      this.unsubscribers.push(
+        this.world.eventBus.on("entity:spawned", (e) => this.createEntitySprite(e)),
+        this.world.eventBus.on("entity:removed", (e) => this.destroyEntitySprite(e)),
+        this.world.eventBus.on("fx:hit", (fx) => this.spawnHitFx(fx)),
+        this.world.eventBus.on("fx:explosion", (fx) => this.spawnExplosionFx(fx))
+      );
     }
     createEntitySprite(entity) {
+      if (this.destroyed) return;
       if (this.sprites.has(entity.id)) return;
       const el = document.createElement("img");
       el.style.cssText = `position:absolute;width:${CELL_SIZE}px;height:${CELL_SIZE}px;image-rendering:pixelated;pointer-events:none;z-index:${entity.isPlayer ? 20 : 15};will-change:transform;`;
@@ -7958,9 +8262,11 @@
       const el = document.createElement("div");
       el.style.cssText = `position:absolute;left:${scr.x + CELL_SIZE / 2 - 10}px;top:${scr.y + CELL_SIZE / 2 - 10}px;width:20px;height:20px;background:radial-gradient(circle,#ff6600,#ff0000);border-radius:50%;opacity:0.8;pointer-events:none;z-index:101;animation:hitFlash 0.2s ease-out forwards;`;
       this.entityLayer.appendChild(el);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        this.fxTimers.delete(timer);
         if (el.parentNode) el.remove();
       }, 200);
+      this.fxTimers.add(timer);
     }
     spawnExplosionFx(fx) {
       const cam = this.world.camera;
@@ -7969,11 +8275,33 @@
       const el = document.createElement("div");
       el.style.cssText = `position:absolute;left:${scr.x + CELL_SIZE / 2 - radius}px;top:${scr.y + CELL_SIZE / 2 - radius}px;width:${radius * 2}px;height:${radius * 2}px;background:radial-gradient(circle,rgba(255,200,50,0.9),rgba(255,100,0,0.7),transparent);border-radius:50%;pointer-events:none;z-index:101;animation:explode 0.35s ease-out forwards;`;
       this.entityLayer.appendChild(el);
-      setTimeout(() => {
+      const timer = setTimeout(() => {
+        this.fxTimers.delete(timer);
         if (el.parentNode) el.remove();
       }, 350);
+      this.fxTimers.add(timer);
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      for (const off of this.unsubscribers) off();
+      this.unsubscribers = [];
+      for (const timer of this.fxTimers) clearTimeout(timer);
+      this.fxTimers.clear();
+      for (const s of this.sprites.values()) {
+        s.element.remove();
+        s.hpBar.remove();
+      }
+      for (const el of this.projectileSprites.values()) el.remove();
+      for (const el of this.smokeElements.values()) el.remove();
+      this.sprites.clear();
+      this.projectileSprites.clear();
+      this.smokeElements.clear();
+      this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+      this.obstacleCtx?.clearRect(0, 0, this.obstacleCanvas.width, this.obstacleCanvas.height);
     }
     draw() {
+      if (this.destroyed) return;
       if (!this.world.grid || !this.world.grid.sector) return;
       this.drawGround();
       this.drawObstacles();
@@ -7983,7 +8311,9 @@
     }
   }
   function injectRendererStyles() {
+    if (document.getElementById("subgraphs-renderer-styles")) return;
     const style = document.createElement("style");
+    style.id = "subgraphs-renderer-styles";
     style.textContent = `
     @keyframes explode { 0% { transform: scale(0.3); opacity: 1; } 100% { transform: scale(1.6); opacity: 0; } }
     @keyframes hitFlash { 0% { transform: scale(0.5); opacity: 0.8; } 100% { transform: scale(1.5); opacity: 0; } }
@@ -8026,6 +8356,18 @@
     constructor(db, world) {
       this.db = db;
       this.world = world;
+      this.pendingSaves = /* @__PURE__ */ new Set();
+      this.saveQueue = Promise.resolve();
+    }
+    enqueueSave(task) {
+      const operation = this.saveQueue.then(task);
+      this.saveQueue = operation.catch(() => void 0);
+      this.pendingSaves.add(operation);
+      operation.then(
+        () => this.pendingSaves.delete(operation),
+        () => this.pendingSaves.delete(operation)
+      );
+      return operation;
     }
     migrate(data) {
       if (!data) return data;
@@ -8046,27 +8388,47 @@
       }
       return data;
     }
-    async saveAuto() {
+    saveAuto() {
+      return this.enqueueSave(() => this._saveAuto());
+    }
+    async _saveAuto() {
+      if (this.world.disposing || this.world.disposed) return false;
       if (this.world.whenSectorStable) await this.world.whenSectorStable();
+      if (this.world.disposing || this.world.disposed) return false;
       const data = this.world.serialize();
       data.version = SAVE_VERSION;
-      const prev = await this.db.get("saves", AUTO_KEY);
-      if (prev) await this.db.put("saves", AUTO_BACKUP_KEY, prev);
-      await this.db.put("saves", AUTO_KEY, { ...data, savedAt: Date.now() });
+      await this.db.writeAutoSave(data);
       return true;
     }
-    async saveManual(slot) {
+    saveManual(slot) {
+      return this.enqueueSave(() => this._saveManual(slot));
+    }
+    async _saveManual(slot) {
+      if (this.world.disposing || this.world.disposed) return false;
       if (slot < 1 || slot > MANUAL_MAX) return false;
       if (this.world.whenSectorStable) await this.world.whenSectorStable();
+      if (this.world.disposing || this.world.disposed) return false;
       const key = MANUAL_KEY_PREFIX + slot;
       const data = this.world.serialize();
       data.version = SAVE_VERSION;
-      await this.db.put("saves", key, { ...data, savedAt: Date.now() });
+      await this.db.writeManualSave(key, data);
       return true;
     }
+    async whenSavesIdle() {
+      while (this.pendingSaves.size) await Promise.allSettled(Array.from(this.pendingSaves));
+    }
     async load(key) {
+      await this.whenSavesIdle();
+      if (this.world.disposing || this.world.disposed || this.world.game?.state === "STOPPING") return false;
       const raw = await this.db.get("saves", key);
+      if (this.world.disposing || this.world.disposed || this.world.game?.state === "STOPPING") return false;
       if (!raw) return false;
+      const activeContent = await this.db.get("content_meta", "active");
+      if (this.world.disposing || this.world.disposed || this.world.game?.state === "STOPPING") return false;
+      if (activeContent?.contentId && raw.contentId !== activeContent.contentId) {
+        console.warn("[SaveManager] Save belongs to a different content package:", key);
+        return false;
+      }
       const version = raw.version || 1;
       if (version > SAVE_VERSION) {
         console.error("[SaveManager] Save version", version, "is newer than current", SAVE_VERSION);
@@ -8095,6 +8457,7 @@
       return this.load(MANUAL_KEY_PREFIX + slot);
     }
     async listSaves() {
+      await this.whenSavesIdle();
       const out = { auto: null, autoBackup: null, manual: [] };
       out.auto = await this.db.get("saves", AUTO_KEY);
       out.autoBackup = await this.db.get("saves", AUTO_BACKUP_KEY);
@@ -8105,14 +8468,10 @@
       return out;
     }
     async deleteSave(key) {
-      await this.db.delete("saves", key);
+      return this.enqueueSave(() => this.db.delete("saves", key));
     }
     async deleteAllSaves() {
-      await this.db.deleteAllSaves();
-    }
-    async deleteAllGameData() {
-      await this.db.clearAll();
-      await this.db.deleteAllSaves();
+      return this.enqueueSave(() => this.db.deleteAllSaves());
     }
   }
   function applyPlayerLoadout(entity) {
@@ -8134,7 +8493,7 @@
     entity.currentBurstId = null;
   }
   class GameEngine {
-    constructor(db, assets) {
+    constructor(db, assets, { onExit = null } = {}) {
       this.db = db;
       this.assets = assets;
       this.clock = new SimulationClock();
@@ -8152,27 +8511,41 @@
       this.lifecycleListenersBound = false;
       this.autoSaveTimer = 0;
       this.worldDataMissing = false;
+      this.onExit = onExit;
+      this.sessionGeneration = 1;
+      this.initialized = false;
+      this.disposed = false;
+      this.disposePromise = null;
+      this.quitPromise = null;
+      this.quitStage = "idle";
+      this.dataPrompt = null;
       this.dom = null;
       this.renderer = null;
       this.debug = null;
       this.input = null;
     }
     async init() {
+      if (this.disposed || this.initialized) return false;
       injectRendererStyles();
       this.createDOM();
       this.bindUI();
       this.bindLifecycleListeners();
       this.world.eventBus.on("player:died", () => this.onPlayerDied());
       this.world.eventBus.on("player:respawned", () => this.onPlayerRespawned());
+      const sessionToken = this.sessionGeneration;
       try {
         await this.world.init();
+        if (!this.isSessionCurrent(sessionToken)) return false;
         applyPlayerLoadout(this.world.player);
       } catch (err) {
+        if (!this.isSessionCurrent(sessionToken)) return false;
         console.warn("[Subgraphs] World init failed (data missing?):", err.message);
         this.worldDataMissing = true;
         this.world.eventBus.emit("hud:message", "Данные не загружены. Меню → Данные игры → Загрузить ZIP.");
         this.showDataPrompt();
       }
+      this.initialized = true;
+      return true;
     }
     showDataPrompt() {
       const overlay = document.createElement("div");
@@ -8185,34 +8558,36 @@
     `;
       overlay.innerHTML = `
       <h3 style="margin-top:0;color:#ff9800;">Данные игры не загружены</h3>
-      <p>Чтобы начать играть, загрузите ZIP с данными игры.</p>
-      <button id="open-data-screen" style="padding:8px 16px;background:#1565c0;color:#fff;border:none;cursor:pointer;margin-right:8px;">
-        Открыть «Данные игры»
-      </button>
-      <button id="open-menu" style="padding:8px 16px;background:#555;color:#fff;border:none;cursor:pointer;">
-        Меню
+      <p>Чтобы начать играть, вернитесь в главное меню и откройте раздел «Данные игры».</p>
+      <button id="return-to-shell" style="padding:8px 16px;background:#1565c0;color:#fff;border:none;cursor:pointer;">
+        Вернуться в главное меню
       </button>
     `;
-      document.body.appendChild(overlay);
-      overlay.querySelector("#open-data-screen").onclick = () => {
+      this.dataPrompt?.remove();
+      this.dataPrompt = overlay;
+      (this.dom?.overlayLayer || document.body).appendChild(overlay);
+      overlay.querySelector("#return-to-shell").onclick = async () => {
         overlay.remove();
-        this.world.ui.dataScreen.toggle();
-      };
-      overlay.querySelector("#open-menu").onclick = () => {
-        overlay.remove();
-        this.world.ui.menu.toggle();
+        if (this.dataPrompt === overlay) this.dataPrompt = null;
+        await this.quit();
       };
     }
     async reloadWorld() {
+      if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
+      const sessionToken = this.sessionGeneration;
       this.worldDataMissing = false;
       try {
         await this.world.init();
+        if (!this.isSessionCurrent(sessionToken)) return false;
         applyPlayerLoadout(this.world.player);
         this.world.eventBus.emit("hud:message", "Мир загружен");
+        return true;
       } catch (err) {
+        if (!this.isSessionCurrent(sessionToken)) return false;
         console.warn("[Subgraphs] Reload failed:", err.message);
         this.worldDataMissing = true;
         this.showDataPrompt();
+        return false;
       }
     }
     createDOM() {
@@ -8220,6 +8595,9 @@
       root.id = "subgraphs-root";
       root.style.cssText = "display:flex;flex-direction:row;gap:16px;margin:20px auto;user-select:none;width:auto;";
       document.body.appendChild(root);
+      const overlayLayer = document.createElement("div");
+      overlayLayer.id = "session-overlay-layer";
+      root.appendChild(overlayLayer);
       const viewport = document.createElement("div");
       viewport.id = "viewport-container";
       viewport.style.cssText = `position:relative;width:${VIEW_W * CELL_SIZE}px;height:${VIEW_H * CELL_SIZE}px;overflow:hidden;flex-shrink:0;background:#000;`;
@@ -8241,7 +8619,7 @@
       const sidebar = document.createElement("div");
       sidebar.style.cssText = "display:flex;flex-direction:column;gap:12px;flex-shrink:0;";
       root.appendChild(sidebar);
-      this.dom = { root, viewport, gameCanvas, obstacleCanvas, entityLayer, sidebar };
+      this.dom = { root, overlayLayer, viewport, gameCanvas, obstacleCanvas, entityLayer, sidebar };
     }
     bindUI() {
       this.renderer = new Renderer(
@@ -8269,12 +8647,7 @@
       settingsScreen.mount();
       const menu = new Menu(this.world, this.saveManager);
       menu.mount();
-      const dataScreen = new DataScreen(this.world, this.db, this.saveManager);
-      dataScreen.mount();
-      dataScreen.onAfterImport = () => {
-        if (this.worldDataMissing) this.reloadWorld();
-      };
-      this.world.ui = { hud, inventory, minimap, globalMap, menu, settings: settingsScreen, dataScreen };
+      this.world.ui = { hud, inventory, minimap, globalMap, menu, settings: settingsScreen };
       this.world.eventBus.on("sector:changed", () => {
         if (this.renderer) this.renderer.draw();
       });
@@ -8306,9 +8679,12 @@
       );
       this.lifecycleListenersBound = true;
     }
+    isSessionCurrent(token) {
+      return !this.disposed && this.state !== GameEngine.STATE.STOPPING && token === this.sessionGeneration;
+    }
     start() {
+      if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
       if (this.state === GameEngine.STATE.RUNNING) return false;
-      if (this.state === GameEngine.STATE.STOPPING) return false;
       if (this.state === GameEngine.STATE.OPERATING) {
         this.stateBeforeOperation = GameEngine.STATE.RUNNING;
         return true;
@@ -8361,6 +8737,7 @@
       this.world?.eventBus?.emit("game:state-changed", state);
     }
     onWorldOperationChanged(operationCount) {
+      if (this.disposed || this.state === GameEngine.STATE.STOPPING) return;
       const active = operationCount > 0;
       if (active) {
         if (this.state !== GameEngine.STATE.OPERATING) {
@@ -8381,17 +8758,19 @@
       }
     }
     scheduleFrame() {
+      if (this.disposed || this.state === GameEngine.STATE.STOPPING) return;
       if (this.rafId !== null || this.state !== GameEngine.STATE.RUNNING) return;
       const generation = this.loopGeneration;
+      const sessionGeneration = this.sessionGeneration;
       let requestedId = null;
       requestedId = requestAnimationFrame((now) => {
         if (this.rafId === requestedId) this.rafId = null;
-        this.loop(now, generation);
+        this.loop(now, generation, sessionGeneration);
       });
       this.rafId = requestedId;
     }
-    loop(now, generation = this.loopGeneration) {
-      if (generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
+    loop(now, generation = this.loopGeneration, sessionGeneration = this.sessionGeneration) {
+      if (this.disposed || sessionGeneration !== this.sessionGeneration || generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
       const dt = this.clock.advance(now) / 1e3;
       this.lastTime = now;
       const gameNow = this.clock.now();
@@ -8424,12 +8803,114 @@
         this.rafId = null;
       }
     }
-    // stop() is a reversible simulation stop. Full runtime destruction and a
-    // reusable READY application shell are implemented in the disposal stage.
+    // stop() is a reversible simulation stop. Use quit() to save and dispose
+    // the current session before returning to the application shell.
     stop() {
       this.stopLoop();
       this.input?.resetPressedKeys();
       this.setState(GameEngine.STATE.READY);
+    }
+    async quit() {
+      if (this.quitPromise) return this.quitPromise;
+      if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
+      this.quitPromise = (async () => {
+        this.quitStage = "waiting-world";
+        console.info("[Subgraphs] Quit stage:", this.quitStage);
+        this.setState(GameEngine.STATE.STOPPING);
+        this.stopLoop();
+        this.input?.resetPressedKeys();
+        try {
+          await this.world.whenSectorStable();
+          await this.saveManager.whenSavesIdle?.();
+          this.quitStage = "saving";
+          console.info("[Subgraphs] Quit stage:", this.quitStage);
+          if (!this.worldDataMissing && this.world.player) {
+            const saved = await this.saveManager.saveAuto();
+            if (!saved) throw new Error("Autosave did not complete");
+          }
+        } catch (err) {
+          console.error("[Subgraphs] Exit save failed:", err);
+          if (!this.disposed) {
+            this.setState(GameEngine.STATE.PAUSED);
+            this.world.eventBus.emit("hud:message", "Не удалось сохранить игру. Выход отменён.");
+          }
+          return false;
+        }
+        this.quitStage = "disposing";
+        console.info("[Subgraphs] Quit stage:", this.quitStage);
+        try {
+          await this.dispose();
+        } catch (err) {
+          console.error("[Subgraphs] Session teardown failed:", err);
+        }
+        this.quitStage = "returning-to-shell";
+        console.info("[Subgraphs] Quit stage:", this.quitStage);
+        try {
+          this.onExit?.();
+        } catch (err) {
+          console.error("[Subgraphs] Exit callback failed:", err);
+        }
+        return true;
+      })().finally(() => {
+        this.quitPromise = null;
+        this.quitStage = "idle";
+      });
+      return this.quitPromise;
+    }
+    dispose() {
+      if (this.disposePromise) return this.disposePromise;
+      if (this.disposed) return Promise.resolve();
+      this.setState(GameEngine.STATE.STOPPING);
+      this.sessionGeneration++;
+      this.stopLoop();
+      this.input?.resetPressedKeys();
+      this.destroyLifecycleListeners();
+      this.world.disposing = true;
+      this.disposePromise = (async () => {
+        const safe = (label, action) => {
+          try {
+            action?.();
+          } catch (err) {
+            console.error(`[Subgraphs] ${label} teardown failed:`, err);
+          }
+        };
+        try {
+          await this.saveManager.whenSavesIdle?.();
+        } catch (err) {
+          console.error("[Subgraphs] Pending save failed during teardown:", err);
+        }
+        try {
+          await this.world.whenSectorStable();
+        } catch (err) {
+          console.error("[Subgraphs] Pending world operation failed during teardown:", err);
+        }
+        safe("Input", () => this.input?.destroy());
+        safe("Renderer", () => this.renderer?.destroy());
+        safe("Debug overlay", () => this.debug?.destroy());
+        const ui = this.world.ui || {};
+        for (const [name, component] of Object.entries({
+          hud: ui.hud,
+          inventory: ui.inventory,
+          minimap: ui.minimap,
+          globalMap: ui.globalMap,
+          menu: ui.menu,
+          settings: ui.settings
+        })) safe(name, () => component?.destroy?.());
+        safe("Data prompt", () => this.dataPrompt?.remove());
+        this.dataPrompt = null;
+        try {
+          await this.world.dispose();
+        } catch (err) {
+          console.error("[Subgraphs] World teardown failed:", err);
+        }
+        safe("Session DOM", () => this.dom?.root?.remove());
+        this.dom = null;
+        this.renderer = null;
+        this.debug = null;
+        this.input = null;
+        this.disposed = true;
+      })();
+      return this.disposePromise;
     }
     destroyLifecycleListeners() {
       for (const off of this.lifecycleListeners) off();
@@ -8444,19 +8925,459 @@
     OPERATING: "OPERATING",
     STOPPING: "STOPPING"
   });
-  (async function main() {
-    const db = new DBManager();
-    await db.init();
-    const assets = new AssetManager(db);
-    const game = new GameEngine(db, assets);
-    try {
-      await game.init();
-      game.start();
-      console.log("[Subgraphs] Ready");
-    } catch (err) {
-      console.error("[Subgraphs] Init failed:", err);
-      alert("Ошибка инициализации. Проверьте консоль.");
+  class DataScreen {
+    constructor(db, { onBack = null, onDataChanged = null, onPurge = null } = {}) {
+      this.db = db;
+      this.onBack = onBack;
+      this.onDataChanged = onDataChanged;
+      this.onPurge = onPurge;
+      this.container = null;
+      this.visible = false;
+      this.stats = null;
+      this.destroyed = false;
+      this.fileInput = null;
+      this.busy = false;
+      this.pendingOperations = /* @__PURE__ */ new Set();
+      this.renderGeneration = 0;
     }
-    window.__subgraphs = { game, db, assets };
+    mount(parent = document.body) {
+      if (this.container || this.destroyed) return;
+      this.container = document.createElement("div");
+      this.container.id = "data-screen";
+      this.container.style.cssText = `
+      position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);
+      background:rgba(0,0,0,0.96);border:2px solid #555;border-radius:8px;
+      padding:20px;z-index:1500;display:none;color:#eee;font-family:monospace;
+      font-size:13px;max-width:520px;width:calc(100% - 40px);max-height:85vh;overflow:auto;
+    `;
+      parent.appendChild(this.container);
+    }
+    async toggle() {
+      if (this.destroyed || !this.container) return;
+      if (this.visible) this.hide();
+      else await this.show();
+    }
+    async show() {
+      if (this.destroyed || !this.container || this.visible) return;
+      this.visible = true;
+      this.container.style.display = "block";
+      await this.render();
+    }
+    hide() {
+      if (!this.container) return;
+      this.visible = false;
+      this.container.style.display = "none";
+    }
+    async collectStats() {
+      const [maps, transitions, sprites, sounds, spawnPoints, saves] = await Promise.all([
+        this.db.getAllKeys("maps"),
+        this.db.getAllKeys("transitions"),
+        this.db.getAllKeys("sprites"),
+        this.db.getAllKeys("sounds"),
+        this.db.getAllKeys("spawn_points"),
+        this.db.getAllKeys("saves")
+      ]);
+      return {
+        maps: maps.length,
+        transitions: transitions.length,
+        sprites: sprites.length,
+        sounds: sounds.length,
+        spawnPoints: spawnPoints.length,
+        saves: saves.length
+      };
+    }
+    async render() {
+      if (this.destroyed || !this.container) return;
+      const generation = ++this.renderGeneration;
+      const stats = await this.collectStats();
+      if (this.destroyed || !this.container || generation !== this.renderGeneration) return;
+      this.stats = stats;
+      const s = stats;
+      const hasData = s.maps > 0 && s.sprites > 0;
+      this.container.innerHTML = `
+      <h3 style="margin-top:0;">${t("data.title")}</h3>
+      <div style="margin-bottom:12px;padding:8px;background:#1a1a1a;border-radius:4px;">
+        <div>${t("data.maps")}: ${s.maps}</div>
+        <div>${t("data.transitions")}: ${s.transitions}</div>
+        <div>${t("data.sprites")}: ${s.sprites}</div>
+        <div>${t("data.sounds")}: ${s.sounds}</div>
+        <div>${t("data.spawnPoints")}: ${s.spawnPoints}</div>
+        <div>${t("save.title")}: ${s.saves}</div>
+      </div>
+      ${!hasData ? `<div style="color:#ff9800;margin-bottom:12px;">${t("data.noData")}</div>` : ""}
+      <div id="data-status" role="status" style="min-height:18px;margin-bottom:8px;color:#bbb;"></div>
+      <div style="display:flex;flex-direction:column;gap:8px;">
+        <button id="data-import" style="padding:8px;background:#1565c0;color:#fff;border:none;cursor:pointer;">${t("data.import")}</button>
+        <button id="data-reset-world" style="padding:8px;background:#8a5a00;color:#fff;border:none;cursor:pointer;">${t("data.resetWorld")}</button>
+        <button id="data-purge" style="padding:8px;background:#b71c1c;color:#fff;border:none;cursor:pointer;">${t("data.purge")}</button>
+        <button id="data-back" style="padding:8px;background:#555;color:#fff;border:none;cursor:pointer;">${t("settings.back")}</button>
+      </div>
+      <div style="margin-top:10px;color:#888;font-size:11px;line-height:1.4;">
+        ${t("data.resetWorldHint")}<br>${t("data.purgeHint")}
+      </div>
+    `;
+      this.container.querySelector("#data-back").onclick = () => {
+        this.hide();
+        this.onBack?.();
+      };
+      this.container.querySelector("#data-import").onclick = () => this.openImportDialog();
+      this.container.querySelector("#data-reset-world").onclick = () => this.trackOperation(this.handleResetWorld());
+      this.container.querySelector("#data-purge").onclick = () => this.trackOperation(this.handlePurge());
+      this.setBusy(this.busy);
+    }
+    setStatus(message) {
+      const status = this.container?.querySelector("#data-status");
+      if (status) status.textContent = message || "";
+    }
+    setBusy(busy) {
+      this.busy = !!busy;
+      for (const selector of ["#data-import", "#data-reset-world", "#data-purge", "#data-back"]) {
+        const button = this.container?.querySelector(selector);
+        if (button) button.disabled = this.busy;
+      }
+    }
+    openImportDialog() {
+      if (this.destroyed || this.busy) return;
+      const input = document.createElement("input");
+      input.type = "file";
+      input.accept = ".zip";
+      input.style.display = "none";
+      document.body.appendChild(input);
+      this.fileInput = input;
+      input.onchange = async (e) => {
+        const file = e.target.files?.[0];
+        if (!file || this.destroyed) {
+          input.remove();
+          return;
+        }
+        try {
+          await this.trackOperation(this.importZip(file));
+        } catch (err) {
+          console.error("[DataScreen] Import failed:", err);
+          this.setStatus(`Ошибка импорта: ${err.message || err}`);
+          alert(`Не удалось импортировать архив: ${err.message || err}`);
+        } finally {
+          input.remove();
+          if (this.fileInput === input) this.fileInput = null;
+        }
+      };
+      input.click();
+    }
+    trackOperation(promise) {
+      this.pendingOperations.add(promise);
+      promise.then(() => this.pendingOperations.delete(promise), () => this.pendingOperations.delete(promise));
+      return promise;
+    }
+    async whenIdle() {
+      while (this.pendingOperations.size) {
+        await Promise.allSettled(Array.from(this.pendingOperations));
+      }
+    }
+    async importZip(file) {
+      if (this.destroyed || this.busy) return false;
+      this.setBusy(true);
+      try {
+        const hasData = this.stats && this.stats.maps > 0;
+        if (hasData && !confirm(t("data.importConfirm"))) return false;
+        if (!window.JSZip) {
+          const script = document.createElement("script");
+          script.src = "https://cdnjs.cloudflare.com/ajax/libs/jszip/3.10.1/jszip.min.js";
+          await new Promise((resolve, reject) => {
+            script.onload = resolve;
+            script.onerror = () => {
+              script.remove();
+              reject(new Error("Failed to load ZIP library"));
+            };
+            document.head.appendChild(script);
+          });
+        }
+        const zip = await window.JSZip.loadAsync(file);
+        const files = Object.values(zip.files).filter((entry) => !entry.dir);
+        const findJson = (suffix) => files.find((entry) => entry.name.endsWith(suffix));
+        const readJson = async (suffix, fallback) => {
+          const entry = findJson(suffix);
+          return entry ? JSON.parse(await entry.async("string")) : fallback;
+        };
+        const manifest = await readJson("manifest.json", null);
+        let datasetId = "legacy-import";
+        let schemaVersion = 1;
+        if (manifest !== null) {
+          if (!manifest || typeof manifest.datasetId !== "string" || !manifest.datasetId.trim() || !Number.isInteger(manifest.schemaVersion) || manifest.schemaVersion !== 1 || !Array.isArray(manifest.files) || !manifest.files.every((item) => typeof item === "string")) {
+            throw new Error("Некорректный manifest.json или неподдерживаемая версия формата");
+          }
+          const archiveNames = new Set(files.map((entry) => entry.name));
+          const missing = manifest.files.filter((name) => !archiveNames.has(name));
+          if (missing.length) throw new Error(`В архиве отсутствуют файлы из manifest.json: ${missing.slice(0, 3).join(", ")}`);
+          datasetId = manifest.datasetId.trim();
+          schemaVersion = manifest.schemaVersion;
+        }
+        const mapsJson = await readJson("sector_maps.json", null);
+        if (!mapsJson) throw new Error("В архиве отсутствует sector_maps.json");
+        const mapObject = mapsJson.sector_maps || mapsJson;
+        if (!mapObject || typeof mapObject !== "object" || Array.isArray(mapObject) || !Object.keys(mapObject).length) {
+          throw new Error("sector_maps.json не содержит корректных карт");
+        }
+        const maps = Object.entries(mapObject).map(([id, value]) => {
+          const key = Number(id);
+          if (!Number.isFinite(key) || !value || typeof value !== "object") throw new Error(`Некорректная карта: ${id}`);
+          return [key, value];
+        });
+        const transitionsJson = await readJson("transitions.json", { transitions: [] });
+        const transitionList = transitionsJson.transitions || transitionsJson;
+        if (!Array.isArray(transitionList)) throw new Error("Некорректный transitions.json");
+        const transitions = transitionList.map((tr) => {
+          if (!tr?.from || !tr?.to || !Number.isFinite(Number(tr.from.sectorId)) || !Number.isFinite(Number(tr.from.gx)) || !Number.isFinite(Number(tr.from.gy))) {
+            throw new Error("Некорректная запись перехода между секторами");
+          }
+          return [`${tr.from.sectorId}|${tr.from.gx}|${tr.from.gy}`, tr];
+        });
+        const spawnJson = await readJson("spawn_points.json", {});
+        const spawnList = spawnJson.spawn_points || spawnJson;
+        const spawnPoints = [];
+        if (Array.isArray(spawnList)) {
+          for (const point of spawnList) {
+            if (!point || point.sectorId === void 0) throw new Error("Некорректная точка появления");
+            spawnPoints.push([point.sectorId, { points: [point] }]);
+          }
+        } else if (spawnList && typeof spawnList === "object") {
+          for (const [id, value] of Object.entries(spawnList)) {
+            const key = Number(id);
+            if (!Number.isFinite(key) || !value || typeof value !== "object") throw new Error(`Некорректные точки появления: ${id}`);
+            spawnPoints.push([key, value]);
+          }
+        } else throw new Error("Некорректный spawn_points.json");
+        const sprites = [];
+        const sounds = [];
+        const seenSprites = /* @__PURE__ */ new Set();
+        const seenSounds = /* @__PURE__ */ new Set();
+        const assetHashes = [];
+        for (const entry of files) {
+          const isSprite = entry.name.includes("/sprites/");
+          const isSound = entry.name.includes("/sounds/");
+          if (!isSprite && !isSound) continue;
+          const name = entry.name.split("/").pop().replace(/\.[^.]+$/, "");
+          if (!name) throw new Error(`Некорректное имя ресурса: ${entry.name}`);
+          const target = isSprite ? sprites : sounds;
+          const seen = isSprite ? seenSprites : seenSounds;
+          if (seen.has(name)) throw new Error(`Повторяющийся ресурс: ${name}`);
+          seen.add(name);
+          const blob = await entry.async("blob");
+          if (!blob || !blob.size) throw new Error(`Пустой файл ресурса: ${entry.name}`);
+          target.push([name, blob]);
+          const bytes = new Uint8Array(await blob.arrayBuffer());
+          let assetHash;
+          if (globalThis.crypto?.subtle) {
+            const digest = await crypto.subtle.digest("SHA-256", bytes);
+            assetHash = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+          } else {
+            let hash = 2166136261;
+            for (const byte of bytes) hash = Math.imul(hash ^ byte, 16777619);
+            assetHash = (hash >>> 0).toString(16);
+          }
+          assetHashes.push(`${isSprite ? "s" : "a"}:${name}:${assetHash}`);
+        }
+        if (!sprites.length) throw new Error("В архиве отсутствуют спрайты");
+        const fingerprintSource = JSON.stringify({
+          maps,
+          transitions,
+          spawnPoints,
+          assets: assetHashes.sort()
+        });
+        let contentId;
+        if (globalThis.crypto?.subtle) {
+          const bytes = new TextEncoder().encode(fingerprintSource);
+          const digest = await crypto.subtle.digest("SHA-256", bytes);
+          contentId = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+        } else {
+          let hash = 2166136261;
+          for (let i = 0; i < fingerprintSource.length; i++) hash = Math.imul(hash ^ fingerprintSource.charCodeAt(i), 16777619);
+          contentId = `fnv-${(hash >>> 0).toString(16)}`;
+        }
+        contentId = `${datasetId}:${contentId}`;
+        await this.db.replaceContent({ maps, transitions, sprites, sounds, spawnPoints, contentId, datasetId, schemaVersion });
+        this.onDataChanged?.({ contentChanged: true, contentId, datasetId });
+        await this.render();
+        this.setStatus(t("data.imported"));
+        alert(t("data.imported"));
+        return true;
+      } finally {
+        this.setBusy(false);
+      }
+    }
+    async handleResetWorld() {
+      if (this.destroyed || this.busy) return false;
+      if (!confirm(t("data.resetWorldConfirm"))) return false;
+      this.setBusy(true);
+      try {
+        await this.db.resetWorld();
+        await this.render();
+        this.setStatus(t("data.resetWorldDone"));
+        this.onDataChanged?.();
+        return true;
+      } catch (err) {
+        this.setStatus(`Не удалось сбросить прохождение: ${err.message || err}`);
+        alert(`Не удалось сбросить прохождение: ${err.message || err}`);
+        return false;
+      } finally {
+        this.setBusy(false);
+      }
+    }
+    async handlePurge() {
+      if (this.destroyed || this.busy) return false;
+      if (!confirm(t("data.purgeConfirm"))) return false;
+      this.setBusy(true);
+      this.setStatus(t("data.purgeStarting"));
+      try {
+        await this.db.deleteDatabase({ onBlocked: () => this.setStatus(t("data.purgeBlocked")) });
+        localStorage.removeItem(DBManager.settingsKey);
+        this.setStatus(t("data.purgeDone"));
+        this.onPurge?.();
+        return true;
+      } catch (err) {
+        try {
+          await this.db.init();
+        } catch {
+        }
+        this.setStatus(`Не удалось полностью удалить данные: ${err.message || err}`);
+        alert(`Не удалось полностью удалить данные: ${err.message || err}`);
+        return false;
+      } finally {
+        this.setBusy(false);
+      }
+    }
+    destroy() {
+      if (this.destroyed) return;
+      this.destroyed = true;
+      this.renderGeneration++;
+      this.fileInput?.remove();
+      this.fileInput = null;
+      this.container?.remove();
+      this.container = null;
+    }
+  }
+  (async function main() {
+    const shell = document.createElement("div");
+    shell.id = "subgraphs-app-shell";
+    shell.style.cssText = "max-width:520px;margin:12vh auto;padding:28px;background:#111;border:1px solid #555;border-radius:8px;color:#eee;font:14px monospace;text-align:center;";
+    shell.innerHTML = `
+    <h2 style="margin:0 0 18px;">Subgraphs</h2>
+    <div style="display:flex;flex-direction:column;gap:10px;">
+      <button id="sg-new" disabled style="padding:10px;background:#2e7d32;color:#fff;border:0;cursor:pointer;">Новая игра</button>
+      <button id="sg-continue" disabled style="padding:10px;background:#1565c0;color:#fff;border:0;cursor:pointer;">Продолжить</button>
+      <button id="sg-data" disabled style="padding:10px;background:#555;color:#fff;border:0;cursor:pointer;">Данные игры</button>
+    </div>
+    <div id="sg-status" role="status" style="margin-top:14px;color:#aaa;min-height:18px;">Инициализация…</div>
+  `;
+    document.body.appendChild(shell);
+    const status = shell.querySelector("#sg-status");
+    const newButton = shell.querySelector("#sg-new");
+    const continueButton = shell.querySelector("#sg-continue");
+    const dataButton = shell.querySelector("#sg-data");
+    const db = new DBManager();
+    let assets = null;
+    let game = null;
+    let starting = false;
+    let dataScreen = null;
+    function showShell(message = "") {
+      dataScreen?.hide();
+      shell.style.display = "block";
+      status.textContent = message;
+      refreshContinue().catch((err) => console.error("[Subgraphs] Save lookup failed:", err));
+    }
+    async function latestSaveKey() {
+      const candidates = ["auto_save", "auto_save_backup", "manual_save_1", "manual_save_2", "manual_save_3"];
+      const [activeContent, ...entries] = await Promise.all([
+        db.get("content_meta", "active"),
+        ...candidates.map(async (key) => ({ key, data: await db.get("saves", key) }))
+      ]);
+      entries.sort((a, b) => (b.data?.savedAt || 0) - (a.data?.savedAt || 0));
+      return entries.find((entry) => entry.data && (!activeContent?.contentId || entry.data.contentId === activeContent.contentId))?.key || null;
+    }
+    async function refreshContinue() {
+      const key = await latestSaveKey();
+      continueButton.disabled = !key || starting || !assets;
+      continueButton.style.opacity = key ? "1" : "0.45";
+      continueButton.title = key ? "Загрузить последнее совместимое сохранение" : "Совместимых сохранений пока нет";
+    }
+    async function startSession(loadKey = null) {
+      if (starting || game || !assets || dataScreen?.visible || dataScreen?.busy || dataScreen?.pendingOperations?.size) return;
+      starting = true;
+      newButton.disabled = true;
+      continueButton.disabled = true;
+      dataButton.disabled = true;
+      status.textContent = "Запуск игры…";
+      shell.style.display = "none";
+      const session = new GameEngine(db, assets, {
+        onExit: () => {
+          if (game === session) game = null;
+          if (window.__subgraphs) window.__subgraphs.game = null;
+          showShell("Игровая сессия завершена.");
+        }
+      });
+      game = session;
+      window.__subgraphs.game = session;
+      try {
+        const initialized = await session.init();
+        if (initialized === false) throw new Error("Session initialization was cancelled");
+        if (loadKey && !session.worldDataMissing) {
+          const loaded = await session.saveManager.load(loadKey);
+          if (!loaded) session.world.eventBus.emit("hud:message", "Сохранение несовместимо или не удалось загрузить; начата новая игра.");
+        }
+        session.start();
+      } catch (err) {
+        console.error("[Subgraphs] Session start failed:", err);
+        await session.dispose();
+        if (game === session) game = null;
+        window.__subgraphs.game = null;
+        showShell("Не удалось запустить игру. Подробности в консоли.");
+      } finally {
+        starting = false;
+        newButton.disabled = false;
+        dataButton.disabled = false;
+        refreshContinue().catch(() => {
+        });
+      }
+    }
+    try {
+      await db.init({ onBlocked: () => {
+        status.textContent = "Ожидание доступа к базе данных. Закройте другие вкладки игры.";
+        status.style.color = "#ff9800";
+      } });
+      assets = new AssetManager(db);
+      dataScreen = new DataScreen(db, {
+        onBack: () => showShell(),
+        onDataChanged: ({ contentChanged } = {}) => {
+          if (contentChanged) assets.invalidateContent();
+          refreshContinue().catch((err) => console.error("[Subgraphs] Save lookup failed:", err));
+          status.textContent = "Данные игры обновлены.";
+        },
+        onPurge: () => window.location.reload()
+      });
+      dataScreen.mount();
+      newButton.onclick = () => startSession();
+      dataButton.onclick = () => {
+        if (game || starting || dataScreen.busy || dataScreen.pendingOperations.size) return;
+        shell.style.display = "none";
+        dataScreen.show();
+      };
+      continueButton.onclick = async () => {
+        const key = await latestSaveKey();
+        if (key) await startSession(key);
+      };
+      window.__subgraphs = { game: null, db, assets, dataScreen };
+      window.addEventListener("pagehide", () => {
+        if (game) game.dispose().finally(() => assets.dispose());
+        else assets.dispose();
+      }, { once: true });
+      newButton.disabled = false;
+      dataButton.disabled = false;
+      await refreshContinue();
+      showShell();
+      console.log("[Subgraphs] Application ready");
+    } catch (err) {
+      console.error("[Subgraphs] Application bootstrap failed:", err);
+      status.textContent = `Не удалось открыть базу данных игры: ${err?.message || err}. Перезагрузите страницу и проверьте, не открыта ли игра в другой вкладке.`;
+      status.style.color = "#ff9800";
+    }
   })();
 })();

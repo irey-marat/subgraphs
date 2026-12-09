@@ -36,6 +36,12 @@ export class Minimap {
     this.setVisible(!this.visible);
   }
 
+  destroy() {
+    this.container?.remove();
+    this.container = null;
+    this.canvas = null;
+  }
+
   draw() {
     if (!this.visible || !this.canvas) return;
     const grid = this.world.grid;

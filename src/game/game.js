@@ -8,7 +8,6 @@ import { Minimap } from '../ui/minimap.js';
 import { GlobalMap } from '../ui/global-map.js';
 import { Menu } from '../ui/menu.js';
 import { SettingsScreen, SettingsStore } from '../ui/settings-screen.js';
-import { DataScreen } from '../ui/data-screen.js';
 import { DebugOverlay } from '../render/debug.js';
 import { Renderer, injectRendererStyles } from '../render/renderer.js';
 import { SaveManager } from '../save/save-manager.js';
@@ -17,7 +16,7 @@ import { VIEW_W, VIEW_H, CELL_SIZE } from '../core/constants.js';
 import { SimulationClock } from '../core/simulation-clock.js';
 
 export class GameEngine {
-  constructor(db, assets) {
+  constructor(db, assets, { onExit = null } = {}) {
     this.db = db;
     this.assets = assets;
     this.clock = new SimulationClock();
@@ -36,6 +35,14 @@ export class GameEngine {
     this.lifecycleListenersBound = false;
     this.autoSaveTimer = 0;
     this.worldDataMissing = false;
+    this.onExit = onExit;
+    this.sessionGeneration = 1;
+    this.initialized = false;
+    this.disposed = false;
+    this.disposePromise = null;
+    this.quitPromise = null;
+    this.quitStage = 'idle';
+    this.dataPrompt = null;
 
     this.dom = null;
     this.renderer = null;
@@ -44,6 +51,7 @@ export class GameEngine {
   }
 
   async init() {
+    if (this.disposed || this.initialized) return false;
     injectRendererStyles();
     this.createDOM();
     this.bindUI();
@@ -52,15 +60,20 @@ export class GameEngine {
     this.world.eventBus.on('player:died', () => this.onPlayerDied());
     this.world.eventBus.on('player:respawned', () => this.onPlayerRespawned());
 
+    const sessionToken = this.sessionGeneration;
     try {
       await this.world.init();
+      if (!this.isSessionCurrent(sessionToken)) return false;
       applyPlayerLoadout(this.world.player);
     } catch (err) {
+      if (!this.isSessionCurrent(sessionToken)) return false;
       console.warn('[Subgraphs] World init failed (data missing?):', err.message);
       this.worldDataMissing = true;
       this.world.eventBus.emit('hud:message', 'Данные не загружены. Меню → Данные игры → Загрузить ZIP.');
       this.showDataPrompt();
     }
+    this.initialized = true;
+    return true;
   }
 
   showDataPrompt() {
@@ -74,36 +87,38 @@ export class GameEngine {
     `;
     overlay.innerHTML = `
       <h3 style="margin-top:0;color:#ff9800;">Данные игры не загружены</h3>
-      <p>Чтобы начать играть, загрузите ZIP с данными игры.</p>
-      <button id="open-data-screen" style="padding:8px 16px;background:#1565c0;color:#fff;border:none;cursor:pointer;margin-right:8px;">
-        Открыть «Данные игры»
-      </button>
-      <button id="open-menu" style="padding:8px 16px;background:#555;color:#fff;border:none;cursor:pointer;">
-        Меню
+      <p>Чтобы начать играть, вернитесь в главное меню и откройте раздел «Данные игры».</p>
+      <button id="return-to-shell" style="padding:8px 16px;background:#1565c0;color:#fff;border:none;cursor:pointer;">
+        Вернуться в главное меню
       </button>
     `;
-    document.body.appendChild(overlay);
+    this.dataPrompt?.remove();
+    this.dataPrompt = overlay;
+    (this.dom?.overlayLayer || document.body).appendChild(overlay);
 
-    overlay.querySelector('#open-data-screen').onclick = () => {
+    overlay.querySelector('#return-to-shell').onclick = async () => {
       overlay.remove();
-      this.world.ui.dataScreen.toggle();
-    };
-    overlay.querySelector('#open-menu').onclick = () => {
-      overlay.remove();
-      this.world.ui.menu.toggle();
+      if (this.dataPrompt === overlay) this.dataPrompt = null;
+      await this.quit();
     };
   }
 
   async reloadWorld() {
+    if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
+    const sessionToken = this.sessionGeneration;
     this.worldDataMissing = false;
     try {
       await this.world.init();
+      if (!this.isSessionCurrent(sessionToken)) return false;
       applyPlayerLoadout(this.world.player);
       this.world.eventBus.emit('hud:message', 'Мир загружен');
+      return true;
     } catch (err) {
+      if (!this.isSessionCurrent(sessionToken)) return false;
       console.warn('[Subgraphs] Reload failed:', err.message);
       this.worldDataMissing = true;
       this.showDataPrompt();
+      return false;
     }
   }
 
@@ -112,6 +127,10 @@ export class GameEngine {
     root.id = 'subgraphs-root';
     root.style.cssText = 'display:flex;flex-direction:row;gap:16px;margin:20px auto;user-select:none;width:auto;';
     document.body.appendChild(root);
+
+    const overlayLayer = document.createElement('div');
+    overlayLayer.id = 'session-overlay-layer';
+    root.appendChild(overlayLayer);
 
     const viewport = document.createElement('div');
     viewport.id = 'viewport-container';
@@ -139,7 +158,7 @@ export class GameEngine {
     sidebar.style.cssText = 'display:flex;flex-direction:column;gap:12px;flex-shrink:0;';
     root.appendChild(sidebar);
 
-    this.dom = { root, viewport, gameCanvas, obstacleCanvas, entityLayer, sidebar };
+    this.dom = { root, overlayLayer, viewport, gameCanvas, obstacleCanvas, entityLayer, sidebar };
   }
 
   bindUI() {
@@ -177,13 +196,7 @@ export class GameEngine {
     const menu = new Menu(this.world, this.saveManager);
     menu.mount();
 
-    const dataScreen = new DataScreen(this.world, this.db, this.saveManager);
-    dataScreen.mount();
-    dataScreen.onAfterImport = () => {
-      if (this.worldDataMissing) this.reloadWorld();
-    };
-
-    this.world.ui = { hud, inventory, minimap, globalMap, menu, settings: settingsScreen, dataScreen };
+    this.world.ui = { hud, inventory, minimap, globalMap, menu, settings: settingsScreen };
 
     this.world.eventBus.on('sector:changed', () => {
       if (this.renderer) this.renderer.draw();
@@ -222,10 +235,13 @@ export class GameEngine {
     this.lifecycleListenersBound = true;
   }
 
-  start() {
-    if (this.state === GameEngine.STATE.RUNNING) return false;
-    if (this.state === GameEngine.STATE.STOPPING) return false;
+  isSessionCurrent(token) {
+    return !this.disposed && this.state !== GameEngine.STATE.STOPPING && token === this.sessionGeneration;
+  }
 
+  start() {
+    if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
+    if (this.state === GameEngine.STATE.RUNNING) return false;
     if (this.state === GameEngine.STATE.OPERATING) {
       this.stateBeforeOperation = GameEngine.STATE.RUNNING;
       return true;
@@ -286,6 +302,7 @@ export class GameEngine {
   }
 
   onWorldOperationChanged(operationCount) {
+    if (this.disposed || this.state === GameEngine.STATE.STOPPING) return;
     const active = operationCount > 0;
     if (active) {
       if (this.state !== GameEngine.STATE.OPERATING) {
@@ -308,18 +325,20 @@ export class GameEngine {
   }
 
   scheduleFrame() {
+    if (this.disposed || this.state === GameEngine.STATE.STOPPING) return;
     if (this.rafId !== null || this.state !== GameEngine.STATE.RUNNING) return;
     const generation = this.loopGeneration;
+    const sessionGeneration = this.sessionGeneration;
     let requestedId = null;
     requestedId = requestAnimationFrame((now) => {
       if (this.rafId === requestedId) this.rafId = null;
-      this.loop(now, generation);
+      this.loop(now, generation, sessionGeneration);
     });
     this.rafId = requestedId;
   }
 
-  loop(now, generation = this.loopGeneration) {
-    if (generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
+  loop(now, generation = this.loopGeneration, sessionGeneration = this.sessionGeneration) {
+    if (this.disposed || sessionGeneration !== this.sessionGeneration || generation !== this.loopGeneration || this.state !== GameEngine.STATE.RUNNING) return;
     const dt = this.clock.advance(now) / 1000;
     this.lastTime = now;
     const gameNow = this.clock.now();
@@ -362,12 +381,96 @@ export class GameEngine {
     }
   }
 
-  // stop() is a reversible simulation stop. Full runtime destruction and a
-  // reusable READY application shell are implemented in the disposal stage.
+  // stop() is a reversible simulation stop. Use quit() to save and dispose
+  // the current session before returning to the application shell.
   stop() {
     this.stopLoop();
     this.input?.resetPressedKeys();
     this.setState(GameEngine.STATE.READY);
+  }
+
+  async quit() {
+    if (this.quitPromise) return this.quitPromise;
+    if (this.disposed || this.state === GameEngine.STATE.STOPPING) return false;
+    this.quitPromise = (async () => {
+      this.quitStage = 'waiting-world';
+      console.info('[Subgraphs] Quit stage:', this.quitStage);
+      this.setState(GameEngine.STATE.STOPPING);
+      this.stopLoop();
+      this.input?.resetPressedKeys();
+      try {
+        await this.world.whenSectorStable();
+        await this.saveManager.whenSavesIdle?.();
+        this.quitStage = 'saving';
+        console.info('[Subgraphs] Quit stage:', this.quitStage);
+        if (!this.worldDataMissing && this.world.player) {
+          // Quitting writes the autosave channel, preserving all manual slots.
+          // SaveManager rotates the previous autosave into its backup slot.
+          const saved = await this.saveManager.saveAuto();
+          if (!saved) throw new Error('Autosave did not complete');
+        }
+      } catch (err) {
+        console.error('[Subgraphs] Exit save failed:', err);
+        if (!this.disposed) {
+          this.setState(GameEngine.STATE.PAUSED);
+          this.world.eventBus.emit('hud:message', 'Не удалось сохранить игру. Выход отменён.');
+        }
+        return false;
+      }
+      this.quitStage = 'disposing';
+      console.info('[Subgraphs] Quit stage:', this.quitStage);
+      try {
+        await this.dispose();
+      } catch (err) {
+        // A teardown error must not strand the application in a session whose
+        // simulation has already stopped and whose save has already completed.
+        console.error('[Subgraphs] Session teardown failed:', err);
+      }
+      this.quitStage = 'returning-to-shell';
+      console.info('[Subgraphs] Quit stage:', this.quitStage);
+      try { this.onExit?.(); }
+      catch (err) { console.error('[Subgraphs] Exit callback failed:', err); }
+      return true;
+    })().finally(() => { this.quitPromise = null; this.quitStage = 'idle'; });
+    return this.quitPromise;
+  }
+
+  dispose() {
+    if (this.disposePromise) return this.disposePromise;
+    if (this.disposed) return Promise.resolve();
+    this.setState(GameEngine.STATE.STOPPING);
+    this.sessionGeneration++;
+    this.stopLoop();
+    this.input?.resetPressedKeys();
+    this.destroyLifecycleListeners();
+    this.world.disposing = true; // Close the admission gate before waiting for pending UI/world work.
+    this.disposePromise = (async () => {
+      const safe = (label, action) => {
+        try { action?.(); } catch (err) { console.error(`[Subgraphs] ${label} teardown failed:`, err); }
+      };
+      try { await this.saveManager.whenSavesIdle?.(); }
+      catch (err) { console.error('[Subgraphs] Pending save failed during teardown:', err); }
+      try { await this.world.whenSectorStable(); }
+      catch (err) { console.error('[Subgraphs] Pending world operation failed during teardown:', err); }
+
+      safe('Input', () => this.input?.destroy());
+      safe('Renderer', () => this.renderer?.destroy());
+      safe('Debug overlay', () => this.debug?.destroy());
+      const ui = this.world.ui || {};
+      for (const [name, component] of Object.entries({
+        hud: ui.hud, inventory: ui.inventory, minimap: ui.minimap, globalMap: ui.globalMap,
+        menu: ui.menu, settings: ui.settings
+      })) safe(name, () => component?.destroy?.());
+      safe('Data prompt', () => this.dataPrompt?.remove());
+      this.dataPrompt = null;
+      try { await this.world.dispose(); }
+      catch (err) { console.error('[Subgraphs] World teardown failed:', err); }
+      safe('Session DOM', () => this.dom?.root?.remove());
+      this.dom = null;
+      this.renderer = null; this.debug = null; this.input = null;
+      this.disposed = true;
+    })();
+    return this.disposePromise;
   }
 
   destroyLifecycleListeners() {

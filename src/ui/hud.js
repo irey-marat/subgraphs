@@ -12,6 +12,8 @@ export class HUD {
     this.lastUpdate = 0;
     this.beltSlots = [];
     this.messages = [];
+    this.unsubscribers = [];
+    this.destroyed = false;
   }
 
   mount(parent) {
@@ -20,7 +22,7 @@ export class HUD {
     this.container.style.cssText = 'display:flex;flex-direction:column;gap:8px;font-family:monospace;font-size:12px;color:#eee;';
     parent.appendChild(this.container);
     this.build();
-    this.world.eventBus.on('belt:selection', (index) => this.updateBeltSelection(index));
+    this.unsubscribers.push(this.world.eventBus.on('belt:selection', (index) => this.updateBeltSelection(index)));
   }
 
   build() {
@@ -77,7 +79,7 @@ export class HUD {
     `;
     this.refreshElements();
     this.buildBeltSlots();
-    this.world.eventBus.on('hud:message', (msg) => this.setMessage(msg));
+    this.unsubscribers.push(this.world.eventBus.on('hud:message', (msg) => this.setMessage(msg)));
   }
 
   buildBeltSlots() {
@@ -209,11 +211,23 @@ export class HUD {
   }
 
   setMessage(msg) {
+    if (this.destroyed) return;
     if (!this.elements.message) return;
     this.elements.message.textContent = msg;
     clearTimeout(this._msgTimer);
     this._msgTimer = setTimeout(() => {
       if (this.elements.message) this.elements.message.textContent = t('common.ready');
     }, 3000);
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    clearTimeout(this._msgTimer);
+    for (const off of this.unsubscribers) off();
+    this.unsubscribers = [];
+    this.container?.remove();
+    this.elements = {};
+    this.beltSlots = [];
   }
 }

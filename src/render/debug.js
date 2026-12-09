@@ -30,6 +30,8 @@ export class DebugOverlay {
     this.radioLog = [];
     this.botBubbles = new Map();
     this.showBotBubbles = true;
+    this.unsubscribers = [];
+    this.destroyed = false;
     this.mount();
   }
 
@@ -57,24 +59,41 @@ export class DebugOverlay {
       <hr style="margin:4px 0;border-color:#333;">
       <div id="debug-radio-log" style="font-size:10px;color:#aaa;max-height:100px;overflow-y:auto;"></div>
     `;
-    document.body.appendChild(this.panel);
+    (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.panel);
     const bubbleToggle = this.panel.querySelector('#debug-bubbles-toggle');
-    if (bubbleToggle) bubbleToggle.addEventListener('change', () => {
+    this.onBubbleToggle = () => {
       this.showBotBubbles = bubbleToggle.checked;
       this.updateBotBubbles();
-    });
+    };
+    if (bubbleToggle) bubbleToggle.addEventListener('change', this.onBubbleToggle);
 
-    this.container.addEventListener('mousemove', (e) => {
+    this.onMouseMove = (e) => {
       if (!this.enabled) return;
       const rect = this.container.getBoundingClientRect();
       this.mouseX = Math.floor((e.clientX - rect.left) / CELL_SIZE + this.world.camera.x);
       this.mouseY = Math.floor((e.clientY - rect.top) / CELL_SIZE + this.world.camera.y);
-    });
+    };
+    this.container.addEventListener('mousemove', this.onMouseMove);
 
-    this.world.eventBus.on('bot:radio', (msg) => this.logRadio(msg));
+    this.unsubscribers.push(this.world.eventBus.on('bot:radio', (msg) => this.logRadio(msg)));
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const off of this.unsubscribers) off();
+    this.unsubscribers = [];
+    const toggle = this.panel?.querySelector('#debug-bubbles-toggle');
+    if (toggle && this.onBubbleToggle) toggle.removeEventListener('change', this.onBubbleToggle);
+    this.container?.removeEventListener('mousemove', this.onMouseMove);
+    for (const bubble of this.botBubbles.values()) bubble.remove();
+    this.botBubbles.clear();
+    this.canvas?.remove();
+    this.panel?.remove();
   }
 
   logRadio(msg) {
+    if (this.destroyed) return;
     const time = new Date().toLocaleTimeString();
     this.radioLog.unshift(`[${time}] ${msg.name}: ${msg.type}`);
     if (this.radioLog.length > 10) this.radioLog.pop();
@@ -99,7 +118,7 @@ export class DebugOverlay {
   }
 
   redraw() {
-    if (!this.enabled) return;
+    if (this.destroyed || !this.enabled) return;
     const now = performance.now();
     if (now - this.lastRedraw < 100) return;
     this.lastRedraw = now;

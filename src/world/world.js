@@ -77,9 +77,14 @@ export class World {
     this._sectorOperationQueue = Promise.resolve();
     this._sectorOperationCount = 0;
     this._transitionPromise = null;
+    this._deferredEntityEvents = null;
+    this.disposing = false;
+    this.disposed = false;
+    this._disposePromise = null;
   }
 
   init() {
+    if (this.disposing || this.disposed) return Promise.resolve(false);
     this.cancelPendingRespawn();
     return this._enqueueSectorOperation(() => this._init());
   }
@@ -93,42 +98,11 @@ export class World {
     await this.transitionManager.loadAll();
     await this.spawnManager.loadAllSpawnPoints();
 
-    await this.loadCaches(this.currentSectorId);
 
     this.spawnPlayer();
     this.spawnInitialBots();
 
     this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
-  }
-
-  async loadCaches(sectorId) {
-    const data = await this.db.get('caches', sectorId);
-    if (!data) return;
-
-    let list = [];
-    if (Array.isArray(data)) list = data;
-    else if (Array.isArray(data.caches)) list = data.caches;
-
-    for (const cache of list) {
-      if (cache.gx === undefined || cache.gy === undefined) continue;
-      if (!this.grid.isWalkable(cache.gx, cache.gy, null)) continue;
-
-      const items = (cache.items || []).map((it) => {
-        if (typeof it === 'string') return { id: it };
-        if (it && it.id) return { id: it.id };
-        return null;
-      }).filter(Boolean);
-
-      if (items.length === 0) continue;
-
-      this.poiManager.createLoot({
-        sectorId,
-        gx: cache.gx,
-        gy: cache.gy,
-        items
-      });
-    }
-    console.log('[World] caches loaded for sector', sectorId, ':', list.length);
   }
 
   selectBeltSlot(index) {
@@ -284,7 +258,7 @@ export class World {
     const bot = new Entity({ id, type: 'bot', gx, gy, profile, world: this });
     this.setupBot(bot, profile);
     this.entities.set(id, bot);
-    this.eventBus.emit('entity:spawned', bot);
+    this.emitEntityEvent('entity:spawned', bot);
     return bot;
   }
 
@@ -503,7 +477,7 @@ export class World {
     } else {
       this.dropBotLoot(entity);
     }
-    this.eventBus.emit('entity:removed', entity);
+    this.emitEntityEvent('entity:removed', entity);
   }
 
   cancelPendingRespawn() {
@@ -698,17 +672,37 @@ export class World {
     return this.transitionToSector(tr.to.sectorId, tr.to.gx, tr.to.gy);
   }
 
+  emitEntityEvent(type, entity) {
+    if (this._deferredEntityEvents) {
+      this._deferredEntityEvents.push({ type, entity });
+      return;
+    }
+    this.eventBus.emit(type, entity);
+  }
+
+  flushEntityEvents() {
+    const events = this._deferredEntityEvents || [];
+    this._deferredEntityEvents = null;
+    for (const { type, entity } of events) this.eventBus.emit(type, entity);
+  }
+
+  discardEntityEvents() {
+    this._deferredEntityEvents = null;
+  }
+
   _enqueueSectorOperation(operation) {
+    if (this.disposing || this.disposed) return Promise.resolve(false);
     this._sectorOperationCount++;
     this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
     const result = this._sectorOperationQueue.then(operation, operation);
-    // Keep the queue usable after a failed operation while returning the
-    // original rejection to the caller.
-    this._sectorOperationQueue = result.catch(() => {});
-    return result.finally(() => {
+    const tracked = result.finally(() => {
       this._sectorOperationCount = Math.max(0, this._sectorOperationCount - 1);
       this.game?.onWorldOperationChanged?.(this._sectorOperationCount);
     });
+    // The stable queue must include the finalizer, so waiting for it also
+    // guarantees the operation count/state transition has completed.
+    this._sectorOperationQueue = tracked.catch(() => {});
+    return tracked;
   }
 
   whenSectorStable() {
@@ -749,38 +743,83 @@ export class World {
   }
 
   async _performSectorTransition(targetSectorId, entryGx, entryGy) {
-    this.saveSectorState(this.currentSectorId);
+    // All asynchronous preparation happens before touching the active world.
+    const stagedGrid = await this.grid.prepareSector(targetSectorId);
+    await this.assets.preloadLevel(stagedGrid.sector);
 
-    for (const [id, e] of Array.from(this.entities)) {
-      if (e.isPlayer) continue;
-      this.entities.delete(id);
-      this.eventBus.emit('entity:removed', e);
+    const previous = {
+      currentSectorId: this.currentSectorId,
+      grid: {
+        sector: this.grid.sector, transitions: this.grid.transitions,
+        spawnPoints: this.grid.spawnPoints, occupancy: this.grid.occupancy,
+        obstacleList: this.grid.obstacleList, obstacleAnchors: this.grid.obstacleAnchors,
+        skippedObstacles: this.grid._skippedObstacles
+      },
+      entities: new Map(this.entities),
+      sectorStates: new Map(this.sectorStates),
+      pois: new Map(this.poiManager.pois),
+      poiNextId: this.poiManager.nextId,
+      player: this.player ? { gx: this.player.gx, gy: this.player.gy, moveCooldown: this.player.moveCooldown } : null,
+      nextEntityId: this._nextEntityId,
+      selectedBeltSlot: this.selectedBeltSlot,
+      smokeClouds: this.smokeClouds,
+      camera: { x: this.camera.x, y: this.camera.y },
+      groups: new Map(this.groupManager?.groups || []),
+      botToGroup: new Map(this.groupManager?.botToGroup || [])
+    };
+
+    this._deferredEntityEvents = [];
+    try {
+      this.saveSectorState(previous.currentSectorId);
+      for (const [id, entity] of Array.from(this.entities)) {
+        if (entity.isPlayer) continue;
+        this.entities.delete(id);
+        this.emitEntityEvent('entity:removed', entity);
+      }
+
+      this.grid.commitSector(stagedGrid);
+      this.currentSectorId = targetSectorId;
+      this.player.gx = entryGx;
+      this.player.gy = entryGy;
+      this.player.moveCooldown = 0.15;
+      this.selectedBeltSlot = null;
+
+      this.restoreSectorState(targetSectorId);
+      if (this.aliveBotCount() === 0) this.spawnInitialBotsForSector(targetSectorId);
+
+      this.smokeClouds = this.smokeClouds.filter((smoke) => smoke.sectorId === targetSectorId);
+      if (this.groupManager) {
+        this.groupManager.groups.clear();
+        this.groupManager.botToGroup.clear();
+      }
+      this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
+    } catch (err) {
+      this.currentSectorId = previous.currentSectorId;
+      this.grid.commitSector({
+        ...previous.grid,
+        _skippedObstacles: previous.grid.skippedObstacles
+      });
+      this.entities = previous.entities;
+      this.sectorStates = previous.sectorStates;
+      this.poiManager.pois = previous.pois;
+      this.poiManager.nextId = previous.poiNextId;
+      if (this.player && previous.player) Object.assign(this.player, previous.player);
+      this._nextEntityId = previous.nextEntityId;
+      this.selectedBeltSlot = previous.selectedBeltSlot;
+      this.smokeClouds = previous.smokeClouds;
+      this.camera.x = previous.camera.x;
+      this.camera.y = previous.camera.y;
+      if (this.groupManager) {
+        this.groupManager.groups = previous.groups;
+        this.groupManager.botToGroup = previous.botToGroup;
+      }
+      this.discardEntityEvents();
+      throw err;
     }
+
     this.clearTransientCombatState();
-    this.smokeClouds = this.smokeClouds.filter((s) => s.sectorId === targetSectorId);
-
-    this.currentSectorId = targetSectorId;
-    await this.grid.loadSector(targetSectorId);
-    await this.assets.preloadLevel(this.grid.sector);
-
-    this.player.gx = entryGx;
-    this.player.gy = entryGy;
-    this.player.moveCooldown = 0.15;
-
-    this.selectedBeltSlot = null;
+    this.flushEntityEvents();
     this.eventBus.emit('belt:selection', null);
-
-    this.restoreSectorState(targetSectorId);
-    if (this.aliveBotCount() === 0) this.spawnInitialBotsForSector(targetSectorId);
-
-    await this.loadCaches(targetSectorId);
-
-    if (this.groupManager) {
-      this.groupManager.groups.clear();
-      this.groupManager.botToGroup.clear();
-    }
-
-    this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
     this.eventBus.emit('hud:message', t('msg.entered', { name: this.grid.sector.name || targetSectorId }));
     this.eventBus.emit('sector:changed', targetSectorId);
   }
@@ -847,7 +886,7 @@ export class World {
     const saved = this.sectorStates.get(sectorId);
     if (!saved) return;
 
-    this.poiManager.deserialize((saved.pois || []).filter((p) => p.sectorId === sectorId));
+    this.poiManager.replaceSector(sectorId, saved.pois || []);
 
     const pendingBots = [];
     for (const b of saved.bots) {
@@ -881,7 +920,7 @@ export class World {
       }
 
       this.entities.set(bot.id, bot);
-      this.eventBus.emit('entity:spawned', bot);
+      this.emitEntityEvent('entity:spawned', bot);
     }
 
     if (pendingBots.length > 0) {
@@ -892,6 +931,7 @@ export class World {
   }
 
   update(dt, now) {
+    if (this.disposing || this.disposed) return;
     if (this._sectorOperationCount > 0 || this._transitionPromise) return;
     if (!this.player || !this.grid.sector) return;
 
@@ -937,7 +977,41 @@ export class World {
     this.lastRemoteTick = now;
   }
 
+  dispose() {
+    if (this._disposePromise) return this._disposePromise;
+    if (this.disposed) return Promise.resolve();
+    this.disposing = true;
+    this.cancelPendingRespawn();
+    this._disposePromise = (async () => {
+      // Let operations already admitted to the queue finish; no new ones are accepted.
+      await this.whenSectorStable();
+      this.clearTransientCombatState();
+      for (const entity of this.entities.values()) {
+        entity.botBrain?.dispose?.();
+        entity.destroy?.();
+      }
+      this.entities.clear();
+      this.player = null;
+      this.smokeClouds = [];
+      this.poiManager?.pois?.clear();
+      this.groupManager?.groups?.clear();
+      this.groupManager?.botToGroup?.clear();
+      this.radioManager?.dispose?.();
+      this.spawnManager?.dispose?.();
+      this.inactiveSectors.clear();
+      this.sectorStates.clear();
+      this.grid.sector = null;
+      this.ui = null;
+      this.eventBus.clear();
+      this.game = null;
+      this.disposed = true;
+      this.disposing = false;
+    })();
+    return this._disposePromise;
+  }
+
   serialize() {
+    if (this.disposing || this.disposed) throw new Error('World is being disposed');
     const sectorStates = [];
     for (const [sectorId, s] of this.sectorStates.entries()) {
       sectorStates.push({
@@ -1004,61 +1078,123 @@ export class World {
   }
 
   async _deserialize(data) {
+    const targetSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
 
-    // Projectiles and delayed combat callbacks are transient and are not saved.
-    // Discard them before replacing the entity graph from the save.
-    this.clearTransientCombatState();
-    this._nextEntityId = data.nextEntityId || 1;
+    // Stage every asynchronous dependency and deserialize failure-prone value
+    // before replacing the currently playable world.
+    const stagedGrid = await this.grid.prepareSector(targetSectorId);
+    await this.assets.preloadLevel(stagedGrid.sector);
 
-    this.currentSectorId = data.currentSectorId || SAFE_ZONE.sectorId;
-    await this.grid.loadSector(this.currentSectorId);
-    await this.assets.preloadLevel(this.grid.sector);
+    const savedPlayer = data.player ? {
+      hp: data.player.hp,
+      stats: Stats.deserialize(data.player.stats),
+      inventory: Inventory.deserialize(data.player.inventory),
+      gx: data.player.gx,
+      gy: data.player.gy,
+      activeWeaponSlot: data.player.activeWeaponSlot,
+      currentWeaponId: data.player.currentWeaponId,
+      currentAmmo: data.player.currentAmmo,
+      weaponAmmo: data.player.weaponAmmo ? { ...data.player.weaponAmmo } : {},
+      facingAngle: data.player.facingAngle,
+      xp: data.player.xp,
+      level: data.player.level,
+      pointsAvailable: data.player.pointsAvailable
+    } : null;
 
-    const p = data.player;
-    if (p && this.player) {
-      this.player.hp = p.hp;
-      this.player.stats = Stats.deserialize(p.stats);
-      this.player.inventory = Inventory.deserialize(p.inventory);
-      this.player.gx = p.gx;
-      this.player.gy = p.gy;
-      this.player.activeWeaponSlot = p.activeWeaponSlot;
-      this.player.currentWeaponId = p.currentWeaponId;
-      this.player.currentAmmo = p.currentAmmo;
-      this.player.weaponAmmo = p.weaponAmmo ? { ...p.weaponAmmo } : {};
-      if (!p.weaponAmmo && p.currentWeaponId) this.player.weaponAmmo[p.currentWeaponId] = p.currentAmmo;
-      this.player.facingAngle = p.facingAngle;
-      this.player.xp = p.xp;
-      this.player.level = p.level;
-      this.player.pointsAvailable = p.pointsAvailable;
+    const stagedPoiManager = new POIManager(this);
+    stagedPoiManager.deserialize(data.allPois || []);
+    const stagedSectorStates = new Map();
+    for (const state of data.sectorStates || []) {
+      stagedSectorStates.set(state.sectorId, {
+        bots: state.bots || [],
+        pois: stagedPoiManager.deserializeList(state.pois)
+      });
     }
-
-    this.selectedBeltSlot = data.selectedBeltSlot || null;
-
-    this.entities.clear();
-    if (this.player) this.entities.set(this.player.id, this.player);
-
-    this.sectorStates.clear();
-    for (const s of data.sectorStates || []) {
-      this.sectorStates.set(s.sectorId, { bots: s.bots, pois: this.poiManager.deserializeList(s.pois) });
-    }
-
     if (data.currentSectorState) {
-      const cs = data.currentSectorState;
-      this.sectorStates.set(cs.sectorId, { bots: cs.bots, pois: this.poiManager.deserializeList(cs.pois) });
+      const state = data.currentSectorState;
+      stagedSectorStates.set(state.sectorId, {
+        bots: state.bots || [],
+        pois: stagedPoiManager.deserializeList(state.pois)
+      });
     }
 
-    this.poiManager.deserialize(data.allPois || []);
-    this.restoreSmokeClouds(data.smokeClouds || []);
+    const playerFields = this.player ? {
+      hp: this.player.hp, stats: this.player.stats, inventory: this.player.inventory,
+      gx: this.player.gx, gy: this.player.gy, activeWeaponSlot: this.player.activeWeaponSlot,
+      currentWeaponId: this.player.currentWeaponId, currentAmmo: this.player.currentAmmo,
+      weaponAmmo: this.player.weaponAmmo, facingAngle: this.player.facingAngle,
+      xp: this.player.xp, level: this.player.level, pointsAvailable: this.player.pointsAvailable,
+      currentBurstId: this.player.currentBurstId, reloadToken: this.player.reloadToken,
+      isReloading: this.player.isReloading, reloadEndTime: this.player.reloadEndTime
+    } : null;
+    const previous = {
+      currentSectorId: this.currentSectorId,
+      grid: {
+        sector: this.grid.sector, transitions: this.grid.transitions,
+        spawnPoints: this.grid.spawnPoints, occupancy: this.grid.occupancy,
+        obstacleList: this.grid.obstacleList, obstacleAnchors: this.grid.obstacleAnchors,
+        skippedObstacles: this.grid._skippedObstacles
+      },
+      entities: new Map(this.entities),
+      sectorStates: new Map(this.sectorStates),
+      pois: new Map(this.poiManager.pois), poiNextId: this.poiManager.nextId,
+      playerFields, smokeClouds: this.smokeClouds,
+      selectedBeltSlot: this.selectedBeltSlot,
+      nextEntityId: this._nextEntityId,
+      camera: { x: this.camera.x, y: this.camera.y },
+      groups: new Map(this.groupManager?.groups || []),
+      botToGroup: new Map(this.groupManager?.botToGroup || [])
+    };
 
-    this.restoreSectorState(this.currentSectorId);
+    this._deferredEntityEvents = [];
+    try {
+      this.grid.commitSector(stagedGrid);
+      this.currentSectorId = targetSectorId;
 
-    if (this.groupManager) {
-      this.groupManager.groups.clear();
-      this.groupManager.botToGroup.clear();
+      if (savedPlayer && this.player) Object.assign(this.player, savedPlayer);
+      this.selectedBeltSlot = data.selectedBeltSlot || null;
+      for (const entity of this.entities.values()) {
+        if (!entity.isPlayer) this.emitEntityEvent('entity:removed', entity);
+      }
+      this.entities.clear();
+      if (this.player) this.entities.set(this.player.id, this.player);
+
+      this.sectorStates = stagedSectorStates;
+      this.poiManager.pois = stagedPoiManager.pois;
+      this.poiManager.nextId = stagedPoiManager.nextId;
+      this._nextEntityId = data.nextEntityId || 1;
+      this.restoreSmokeClouds(data.smokeClouds || []);
+      this.restoreSectorState(this.currentSectorId);
+
+      if (this.groupManager) {
+        this.groupManager.groups.clear();
+        this.groupManager.botToGroup.clear();
+      }
+      if (this.grid.sector && this.player) {
+        this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
+      }
+    } catch (err) {
+      this.currentSectorId = previous.currentSectorId;
+      this.grid.commitSector({ ...previous.grid, _skippedObstacles: previous.grid.skippedObstacles });
+      this.entities = previous.entities;
+      this.sectorStates = previous.sectorStates;
+      this.poiManager.pois = previous.pois;
+      this.poiManager.nextId = previous.poiNextId;
+      if (this.player && previous.playerFields) Object.assign(this.player, previous.playerFields);
+      this.smokeClouds = previous.smokeClouds;
+      this.selectedBeltSlot = previous.selectedBeltSlot;
+      this._nextEntityId = previous.nextEntityId;
+      this.camera.x = previous.camera.x;
+      this.camera.y = previous.camera.y;
+      if (this.groupManager) {
+        this.groupManager.groups = previous.groups;
+        this.groupManager.botToGroup = previous.botToGroup;
+      }
+      this.discardEntityEvents();
+      throw err;
     }
 
-    if (this.grid.sector) {
-      this.camera.snapTo(this.player.gx, this.player.gy, this.grid.sector.width, this.grid.sector.height);
-    }
+    this.clearTransientCombatState();
+    this.flushEntityEvents();
   }
 }

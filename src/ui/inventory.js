@@ -11,6 +11,8 @@ export class InventoryUI {
     this.world = world;
     this.container = null;
     this.visible = false;
+    this.unsubscribers = [];
+    this.destroyed = false;
   }
 
   mount() {
@@ -22,17 +24,19 @@ export class InventoryUI {
       padding:16px;z-index:1000;display:none;color:#eee;font-family:monospace;font-size:12px;
       max-height:80vh;overflow-y:auto;
     `;
-    document.body.appendChild(this.container);
-    this.world.eventBus.on('belt:selection', () => { if (this.visible) this.render(); });
+    (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
+    this.unsubscribers.push(this.world.eventBus.on('belt:selection', () => { if (this.visible && !this.destroyed) this.render(); }));
   }
 
   toggle() {
+    if (this.destroyed || !this.container) return;
     this.visible = !this.visible;
     this.container.style.display = this.visible ? 'block' : 'none';
     if (this.visible) this.render();
   }
 
   render() {
+    if (this.destroyed || !this.container || !this.world.player) return;
     const inv = this.world.player.inventory;
     const selected = this.world.selectedBeltSlot;
 
@@ -96,5 +100,13 @@ export class InventoryUI {
         this.world.selectBeltSlot(idx);
       };
     });
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const off of this.unsubscribers) off();
+    this.unsubscribers = [];
+    this.container?.remove();
   }
 }

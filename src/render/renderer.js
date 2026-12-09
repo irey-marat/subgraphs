@@ -18,14 +18,20 @@ export class Renderer {
     this.sprites = new Map();
     this.projectileSprites = new Map();
     this.smokeElements = new Map();
+    this.unsubscribers = [];
+    this.fxTimers = new Set();
+    this.destroyed = false;
 
-    this.world.eventBus.on('entity:spawned', (e) => this.createEntitySprite(e));
-    this.world.eventBus.on('entity:removed', (e) => this.destroyEntitySprite(e));
-    this.world.eventBus.on('fx:hit', (fx) => this.spawnHitFx(fx));
-    this.world.eventBus.on('fx:explosion', (fx) => this.spawnExplosionFx(fx));
+    this.unsubscribers.push(
+      this.world.eventBus.on('entity:spawned', (e) => this.createEntitySprite(e)),
+      this.world.eventBus.on('entity:removed', (e) => this.destroyEntitySprite(e)),
+      this.world.eventBus.on('fx:hit', (fx) => this.spawnHitFx(fx)),
+      this.world.eventBus.on('fx:explosion', (fx) => this.spawnExplosionFx(fx))
+    );
   }
 
   createEntitySprite(entity) {
+    if (this.destroyed) return;
     if (this.sprites.has(entity.id)) return;
 
     const el = document.createElement('img');
@@ -251,7 +257,8 @@ export class Renderer {
     const el = document.createElement('div');
     el.style.cssText = `position:absolute;left:${scr.x + CELL_SIZE / 2 - 10}px;top:${scr.y + CELL_SIZE / 2 - 10}px;width:20px;height:20px;background:radial-gradient(circle,#ff6600,#ff0000);border-radius:50%;opacity:0.8;pointer-events:none;z-index:101;animation:hitFlash 0.2s ease-out forwards;`;
     this.entityLayer.appendChild(el);
-    setTimeout(() => { if (el.parentNode) el.remove(); }, 200);
+    const timer = setTimeout(() => { this.fxTimers.delete(timer); if (el.parentNode) el.remove(); }, 200);
+    this.fxTimers.add(timer);
   }
 
   spawnExplosionFx(fx) {
@@ -261,10 +268,27 @@ export class Renderer {
     const el = document.createElement('div');
     el.style.cssText = `position:absolute;left:${scr.x + CELL_SIZE / 2 - radius}px;top:${scr.y + CELL_SIZE / 2 - radius}px;width:${radius * 2}px;height:${radius * 2}px;background:radial-gradient(circle,rgba(255,200,50,0.9),rgba(255,100,0,0.7),transparent);border-radius:50%;pointer-events:none;z-index:101;animation:explode 0.35s ease-out forwards;`;
     this.entityLayer.appendChild(el);
-    setTimeout(() => { if (el.parentNode) el.remove(); }, 350);
+    const timer = setTimeout(() => { this.fxTimers.delete(timer); if (el.parentNode) el.remove(); }, 350);
+    this.fxTimers.add(timer);
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    for (const off of this.unsubscribers) off();
+    this.unsubscribers = [];
+    for (const timer of this.fxTimers) clearTimeout(timer);
+    this.fxTimers.clear();
+    for (const s of this.sprites.values()) { s.element.remove(); s.hpBar.remove(); }
+    for (const el of this.projectileSprites.values()) el.remove();
+    for (const el of this.smokeElements.values()) el.remove();
+    this.sprites.clear(); this.projectileSprites.clear(); this.smokeElements.clear();
+    this.ctx?.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.obstacleCtx?.clearRect(0, 0, this.obstacleCanvas.width, this.obstacleCanvas.height);
   }
 
   draw() {
+    if (this.destroyed) return;
     if (!this.world.grid || !this.world.grid.sector) return;
     this.drawGround();
     this.drawObstacles();
@@ -275,7 +299,9 @@ export class Renderer {
 }
 
 export function injectRendererStyles() {
+  if (document.getElementById('subgraphs-renderer-styles')) return;
   const style = document.createElement('style');
+  style.id = 'subgraphs-renderer-styles';
   style.textContent = `
     @keyframes explode { 0% { transform: scale(0.3); opacity: 1; } 100% { transform: scale(1.6); opacity: 0; } }
     @keyframes hitFlash { 0% { transform: scale(0.5); opacity: 0.8; } 100% { transform: scale(1.5); opacity: 0; } }

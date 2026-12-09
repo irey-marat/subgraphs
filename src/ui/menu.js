@@ -8,6 +8,9 @@ export class Menu {
     this.saveManager = saveManager;
     this.container = null;
     this.visible = false;
+    this.savesVisible = false;
+    this.destroyed = false;
+    this.renderGeneration = 0;
   }
 
   mount() {
@@ -19,7 +22,7 @@ export class Menu {
       padding:24px;z-index:1002;display:none;color:#eee;font-family:monospace;
       min-width:360px;
     `;
-    document.body.appendChild(this.container);
+    (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
   }
 
   toggle() {
@@ -31,8 +34,10 @@ export class Menu {
   }
 
   show({ pause = true } = {}) {
+    if (this.destroyed || !this.container) return false;
     if (this.visible) return false;
     this.visible = true;
+    this.savesVisible = false;
     this.container.style.display = 'block';
     if (pause) this.world.game?.pause('menu');
     this.render();
@@ -40,13 +45,18 @@ export class Menu {
   }
 
   hide({ resume = false } = {}) {
+    if (this.destroyed || !this.container) return;
     this.visible = false;
+    this.savesVisible = false;
     this.container.style.display = 'none';
     if (resume) this.world.game?.resume();
   }
 
   async render() {
+    if (this.destroyed || !this.container) return;
+    const generation = ++this.renderGeneration;
     const saves = await this.saveManager.listSaves();
+    if (this.destroyed || generation !== this.renderGeneration || !this.container) return;
 
     const saveRow = (label, data, key) => {
       const when = data ? new Date(data.savedAt).toLocaleString() : '—';
@@ -70,7 +80,6 @@ export class Menu {
     this.container.innerHTML = `
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:16px;">
         <h2 style="margin:0;">${t('menu.title')}</h2>
-        <button id="menu-data" title="${t('menu.data')}" style="background:none;border:none;color:#888;font-size:16px;cursor:pointer;">ⓘ</button>
       </div>
       <div style="display:flex;flex-direction:column;gap:8px;margin-bottom:16px;">
         <button data-action="resume" style="padding:8px;background:#2e7d32;color:#fff;border:none;cursor:pointer;">${t('common.close')}</button>
@@ -86,10 +95,8 @@ export class Menu {
       </div>
     `;
 
-    this.container.querySelector('#menu-data').onclick = () => {
-      this.hide();
-      this.world.ui.dataScreen.toggle();
-    };
+    const savesPanel = this.container.querySelector('#menu-saves');
+    if (savesPanel) savesPanel.style.display = this.savesVisible ? 'block' : 'none';
 
     this.container.querySelectorAll('button[data-action]').forEach((btn) => {
       btn.onclick = () => this.handle(btn.dataset.action);
@@ -97,17 +104,20 @@ export class Menu {
 
     this.container.querySelectorAll('button[data-save]').forEach((btn) => {
       btn.onclick = async () => {
+        if (this.destroyed || this.world.game?.state === 'STOPPING') return;
         await this.saveManager.saveManual(Number(btn.dataset.save));
-        await this.render();
+        if (!this.destroyed) await this.render();
       };
     });
 
     this.container.querySelectorAll('button[data-load]').forEach((btn) => {
       btn.onclick = async () => {
+        if (this.destroyed || this.world.game?.state === 'STOPPING') return;
         const key = btn.dataset.load;
         if (key === 'auto_save') await this.saveManager.loadAuto();
         else if (key === 'auto_save_backup') await this.saveManager.loadAutoBackup();
         else if (key.startsWith('manual_save_')) await this.saveManager.loadManual(Number(key.split('_').pop()));
+        if (this.destroyed) return;
         this.toggle();
         this.world.eventBus.emit('hud:message', t('save.loaded'));
       };
@@ -115,24 +125,44 @@ export class Menu {
 
     this.container.querySelectorAll('button[data-del]').forEach((btn) => {
       btn.onclick = async () => {
+        if (this.destroyed || this.world.game?.state === 'STOPPING') return;
         if (!confirm(t('save.deleteConfirm'))) return;
         await this.saveManager.deleteSave(btn.dataset.del);
-        await this.render();
+        if (!this.destroyed) await this.render();
       };
     });
   }
 
   async handle(action) {
+    if (this.destroyed || this.world.game?.state === 'STOPPING') return;
     if (action === 'resume') this.hide({ resume: true });
     else if (action === 'quit') {
-      await this.saveManager.saveManual(1);
-      this.world.eventBus.emit('hud:message', t('save.saved'));
+      const button = this.container?.querySelector('button[data-action="quit"]');
+      if (button) button.disabled = true;
+      try {
+        const ok = await this.world.game?.quit();
+        if (ok === false && !this.destroyed) this.world.eventBus.emit('hud:message', 'Не удалось завершить игру: сохранение не выполнено');
+      } catch (err) {
+        console.error('[Menu] Quit failed:', err);
+        if (!this.destroyed) this.world.eventBus.emit('hud:message', 'Не удалось завершить игру. Подробности в консоли.');
+      } finally {
+        if (!this.destroyed && button?.isConnected) button.disabled = false;
+      }
     } else if (action === 'settings') {
       this.hide();
       this.world.ui.settings.toggle();
     } else if (action === 'saves') {
+      this.savesVisible = !this.savesVisible;
       const el = this.container.querySelector('#menu-saves');
-      el.style.display = el.style.display === 'none' ? 'block' : 'none';
+      if (el) el.style.display = this.savesVisible ? 'block' : 'none';
     }
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    this.renderGeneration++;
+    this.container?.remove();
+    this.container = null;
   }
 }

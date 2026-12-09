@@ -37,6 +37,12 @@ export class GlobalMap {
     this.setVisible(!this.visible);
   }
 
+  destroy() {
+    this.container?.remove();
+    this.container = null;
+    this.canvas = null;
+  }
+
   draw() {
     if (!this.visible || !this.canvas) return;
     const ctx = this.canvas.getContext('2d');

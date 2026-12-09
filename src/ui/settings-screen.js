@@ -29,6 +29,8 @@ export class SettingsScreen {
     this.container = null;
     this.visible = false;
     this.rebindingAction = null;
+    this.rebindHandler = null;
+    this.destroyed = false;
   }
 
   mount() {
@@ -40,16 +42,18 @@ export class SettingsScreen {
       padding:20px;z-index:1003;display:none;color:#eee;font-family:monospace;font-size:13px;
       max-height:80vh;overflow-y:auto;min-width:400px;
     `;
-    document.body.appendChild(this.container);
+    (this.world.game?.dom?.overlayLayer || document.body).appendChild(this.container);
   }
 
   toggle() {
+    if (this.destroyed || !this.container) return;
     this.visible = !this.visible;
     this.container.style.display = this.visible ? 'block' : 'none';
     if (this.visible) this.render();
   }
 
   render() {
+    if (this.destroyed || !this.container) return;
     const s = this.settings;
     const keysHtml = Object.keys(GAME_KEYS).map((action) => {
       const code = this.input.keyBindings[action] || GAME_KEYS[action];
@@ -120,12 +124,16 @@ export class SettingsScreen {
       this.input.rebind(action, e.code);
       this.rebindingAction = null;
       window.removeEventListener('keydown', handler, true);
+      this.rebindHandler = null;
       this.render();
     };
+    if (this.rebindHandler) window.removeEventListener('keydown', this.rebindHandler, true);
+    this.rebindHandler = handler;
     window.addEventListener('keydown', handler, true);
   }
 
   saveAndClose() {
+    if (this.destroyed || !this.container) return;
     const showMinimap = this.container.querySelector('#set-minimap').checked;
     const showGlobalMap = this.container.querySelector('#set-global-map').checked;
     const debug = this.container.querySelector('#set-debug').checked;
@@ -150,6 +158,15 @@ export class SettingsScreen {
 
     this.toggle();
     if (this.world.ui.menu && !this.world.ui.menu.visible) this.world.ui.menu.toggle();
+  }
+
+  destroy() {
+    if (this.destroyed) return;
+    this.destroyed = true;
+    if (this.rebindHandler) window.removeEventListener('keydown', this.rebindHandler, true);
+    this.rebindHandler = null;
+    this.container?.remove();
+    this.container = null;
   }
 }
 

@@ -16,12 +16,33 @@ export class GridSystem {
     this._skippedObstacles = 0;
   }
 
+  async prepareSector(id) {
+    // Prepare all sector data on an isolated GridSystem. The active grid is
+    // untouched until every IndexedDB read and occupancy build has succeeded.
+    const staged = new GridSystem(this.db, this.world);
+    staged.sector = await staged.db.get('maps', id);
+    if (!staged.sector) throw new Error('Sector ' + id + ' not found');
+    staged.transitions = await staged.loadTransitions(id);
+    staged.spawnPoints = await staged.loadSpawnPoints(id);
+    staged.buildOccupancy();
+    return staged;
+  }
+
+  commitSector(staged) {
+    if (!staged?.sector) throw new Error('Cannot commit an empty sector');
+    this.sector = staged.sector;
+    this.transitions = staged.transitions;
+    this.spawnPoints = staged.spawnPoints;
+    this.occupancy = staged.occupancy;
+    this.obstacleList = staged.obstacleList;
+    this.obstacleAnchors = staged.obstacleAnchors;
+    this._skippedObstacles = staged._skippedObstacles;
+  }
+
   async loadSector(id) {
-    this.sector = await this.db.get('maps', id);
-    if (!this.sector) throw new Error('Sector ' + id + ' not found');
-    this.transitions = await this.loadTransitions(id);
-    this.spawnPoints = await this.loadSpawnPoints(id);
-    this.buildOccupancy();
+    const staged = await this.prepareSector(id);
+    this.commitSector(staged);
+    return true;
   }
 
   async loadTransitions(sectorId) {
