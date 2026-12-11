@@ -19,10 +19,14 @@ export class WorkingJournal {
     const fingerprint = this.fingerprint(type, data);
     const existing = this.entries.find((entry) => entry.fingerprint === fingerprint);
     if (existing) {
+      const index = this.entries.indexOf(existing);
+      if (index >= 0) this.entries.splice(index, 1);
       existing.time = now;
       existing.ttl = ttl;
       existing.count = (existing.count || 1) + 1;
       existing.data = data;
+      existing.sequence = this.nextSequence++;
+      this.entries.push(existing);
       return existing;
     }
 
@@ -42,13 +46,34 @@ export class WorkingJournal {
     // Some events (notably ally_action) wrap their payload in `data`. Include
     // the action subtype and stable nested coordinates so unrelated actions do
     // not collapse into one counter that can grow indefinitely.
-    const keys = ['type', 'gx', 'gy', 'tx', 'ty', 'fromGx', 'fromGy', 'targetId', 'intent', 'to', 'reason'];
+    const keys = ['type', 'gx', 'gy', 'tx', 'ty', 'fromGx', 'fromGy', 'targetId', 'intent', 'to', 'reason', 'taskId', 'stage', 'result', 'toGx', 'toGy'];
     const stable = {};
     for (const key of keys) {
       if (data?.[key] !== undefined) stable[key] = data[key];
       else if (data?.data?.[key] !== undefined) stable[key] = data.data[key];
     }
     return `${type}:${JSON.stringify(stable)}`;
+  }
+
+  findRecent(type, predicate = null, ageMs = Infinity, now = this.now()) {
+    return this.recent(type, ageMs, now)
+      .filter((entry) => !predicate || predicate(entry))
+      .sort((a, b) => b.time - a.time || b.sequence - a.sequence)[0] || null;
+  }
+
+  recordTaskAttempt(taskId, stage, result, data = {}, now = this.now(), ttl = 12000) {
+    return this.add('task_attempt', { taskId, stage, result, ...data }, ttl, now);
+  }
+
+  recentTaskAttempts(taskId, ageMs = 12000, now = this.now()) {
+    return this.recent('task_attempt', ageMs, now).filter((entry) => entry.data?.taskId === taskId);
+  }
+
+  hasRecentTaskFailure(taskId, stage = null, ageMs = 8000, now = this.now()) {
+    const latest = this.findRecent('task_attempt', (entry) =>
+      entry.data?.taskId === taskId && (!stage || entry.data?.stage === stage), ageMs, now
+    );
+    return latest?.data?.result === 'failed';
   }
 
   priority(type) {
@@ -69,7 +94,12 @@ export class WorkingJournal {
   }
 
   serialize(now = this.now(), limit = 8) {
-    return this.entries.slice(-limit).map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
+    const newest = this.entries
+      .slice()
+      .sort((a, b) => b.time - a.time || b.sequence - a.sequence)
+      .slice(0, limit)
+      .sort((a, b) => a.time - b.time || a.sequence - b.sequence);
+    return newest.map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
   }
 
   restore(data, now = this.now()) {

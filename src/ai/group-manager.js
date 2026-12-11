@@ -219,28 +219,52 @@ export class GroupManager {
     // are candidates; periodic membership refreshes no longer reset the squad.
     const aliveIds = new Set(bots.map((bot) => bot.id));
     for (const id of group.roles.keys()) if (!aliveIds.has(id)) group.roles.delete(id);
-    const assigned = new Set([...group.roles.keys()]);
+    // Role suitability follows the bot's assigned primary loadout, not a
+    // temporary active slot. Snipers and grenadiers are deliberately excluded
+    // from assault/suppression duties; their natural default is to anchor.
+    const weaponProfile = (bot) => {
+      return bot.botBrain.profile?.primaryWeapon || bot.profile?.primaryWeapon || bot.currentWeaponId || '';
+    };
     const scored = bots.map((bot) => {
       const p = bot.botBrain.personality || {};
-      const weapon = bot.getActiveWeapon();
-      const weaponId = weapon ? weapon.id : '';
+      const weaponId = weaponProfile(bot);
       const inCover = !!bot.botBrain.coverPosition;
+      const suppressEligible = ['pkm', 'ak47'].includes(weaponId);
+      const flankEligible = ['ak47', 'ppsh41', 'saiga12'].includes(weaponId);
       return {
         bot,
-        suppressScore: (p.aggression || 0) + (weaponId === 'pkm' ? 1.5 : 0) +
-          (weaponId === 'ak47' ? 0.8 : 0) + (weaponId === 'ppsh41' ? 0.5 : 0) + (inCover ? 0.5 : 0),
+        suppressEligible,
+        flankEligible,
+        anchorOnly: ['svd', 'rocket_launcher'].includes(weaponId),
+        suppressScore: (p.aggression || 0) + (weaponId === 'pkm' ? 2 : 0) +
+          (weaponId === 'ak47' ? 0.7 : 0) + (inCover ? 0.5 : 0),
         flankScore: (p.aggression || 0) * 0.8 + (weaponId === 'saiga12' ? 1.2 : 0) +
-          (weaponId === 'ppsh41' ? 0.8 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
-        anchorScore: (p.discipline || 0) * 1.2 + (weaponId === 'svd' ? 1.2 : 0) + (inCover ? 1 : 0)
+          (weaponId === 'ppsh41' ? 0.8 : 0) + (weaponId === 'ak47' ? 0.5 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
+        anchorScore: (p.discipline || 0) * 1.2 + (weaponId === 'svd' ? 2 : 0) +
+          (weaponId === 'rocket_launcher' ? 1.5 : 0) + (inCover ? 1 : 0)
       };
     });
+
+    // Invalidate assignments that no longer fit the bot's primary weapon.
+    for (const entry of scored) {
+      const role = group.roles.get(entry.bot.id);
+      if ((role === GROUP_ROLE.SUPPRESS && !entry.suppressEligible) ||
+          (role === GROUP_ROLE.FLANK && !entry.flankEligible) ||
+          (entry.anchorOnly && role !== GROUP_ROLE.ANCHOR)) {
+        group.roles.delete(entry.bot.id);
+      }
+    }
+    const assigned = new Set([...group.roles.keys()]);
     const counts = () => {
       const result = { [GROUP_ROLE.ANCHOR]: 0, [GROUP_ROLE.FLANK]: 0, [GROUP_ROLE.SUPPRESS]: 0 };
       for (const role of group.roles.values()) if (result[role] !== undefined) result[role]++;
       return result;
     };
     const assignBest = (scoreKey, role) => {
-      const candidate = scored.filter((entry) => !assigned.has(entry.bot.id))
+      const candidate = scored.filter((entry) => !assigned.has(entry.bot.id) &&
+        (role !== GROUP_ROLE.SUPPRESS || entry.suppressEligible) &&
+        (role !== GROUP_ROLE.FLANK || entry.flankEligible) &&
+        (!entry.anchorOnly || role === GROUP_ROLE.ANCHOR))
         .sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
       if (!candidate) return false;
       group.roles.set(candidate.bot.id, role);
@@ -325,6 +349,14 @@ export class GroupManager {
 
     group.reservations.set(key, { botId, until: now + GROUP_CONFIG.RESERVATION_DURATION_MS });
     return true;
+  }
+
+  releaseReservations(botId) {
+    for (const group of this.groups.values()) {
+      for (const [key, reservation] of group.reservations) {
+        if (reservation.botId === botId) group.reservations.delete(key);
+      }
+    }
   }
 
   isReserved(cell, botId, now) {

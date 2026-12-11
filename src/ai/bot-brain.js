@@ -14,6 +14,7 @@ import { CONSUMABLE_ITEMS } from '../data/items.js';
 import { WorkingJournal } from './working-journal.js';
 import { PersistentGoal } from './persistent-goal.js';
 import { CombatImprint } from './combat-imprint.js';
+import { AITask, TASK_STATE } from './task.js';
 
 const BOT_GRENADE_RANGE = 5;
 const BOT_MEDKIT_THRESHOLD = 0.35;
@@ -112,6 +113,7 @@ export class BotBrain {
     this.flankPosition = null;
     this.flankTargetAnchor = null;
     this.flankRetryAfter = 0;
+    this.groupTask = null;
 
     this.searchPhase = null;
     this.searchPhaseStart = 0;
@@ -153,6 +155,7 @@ export class BotBrain {
     this.currentPath = null;
     this.pathIndex = 0;
     this.pathExpiry = 0;
+    this.currentPathTarget = null;
 
     this.lostTargetTime = 0;
     this.searchTargetPos = null;
@@ -191,8 +194,10 @@ export class BotBrain {
       if (sameInvestigation) {
         // Refresh evidence without resetting the goal's age or progress.
         current.confidence = contact.conf || contact.score || current.confidence || 0.25;
+        if (this.goal.task) this.goal.task.context = this.goal.goalContext(current);
       } else {
         const wasInvestigating = current?.type === 'investigate';
+        const replacedTaskId = this.goal.task?.id || null;
         this.goal.set({
           type: 'investigate',
           sectorId: this.world.currentSectorId,
@@ -205,6 +210,9 @@ export class BotBrain {
         this.searchPhase = null;
         this.searchPhaseStart = 0;
         this.searchTargetPos = null;
+        this.clearPath();
+        if (replacedTaskId) this.logEvent('task_cancelled', { taskId: replacedTaskId, reason: 'goal_retargeted' });
+        this.logEvent('task_started', { taskId: this.goal.task?.id, taskType: this.goal.task?.type, goal: 'investigate' });
         this.logEvent(wasInvestigating ? 'goal_retargeted' : 'goal_started', {
           goal: 'investigate', targetGx: target.gx, targetGy: target.gy, evidence
         });
@@ -213,9 +221,13 @@ export class BotBrain {
     }
 
     if (this.goal.active?.type === 'investigate') {
+      const completedGoal = this.goal.active;
+      const completedTask = this.goal.task;
+      this.goal.complete('evidence_expired', now, { targetGx: completedGoal.targetGx, targetGy: completedGoal.targetGy });
+      this.logEvent('task_completed', { taskId: completedTask?.id, taskType: completedTask?.type, reason: 'evidence_expired' });
       this.logEvent('goal_completed', {
         goal: 'investigate', reason: 'evidence_expired',
-        targetGx: this.goal.active.targetGx, targetGy: this.goal.active.targetGy
+        targetGx: completedGoal.targetGx, targetGy: completedGoal.targetGy
       });
       this.goal.set({ type: 'patrol', sectorId: this.world.currentSectorId }, now);
       this.searchPhase = null;
@@ -233,10 +245,13 @@ export class BotBrain {
 
   setPersistentGoalStage(stage, now = this.world.clock.now()) {
     const goal = this.goal?.active;
-    if (!goal || goal.type !== 'investigate' || goal.stage === stage) return;
+    if (!goal || goal.type !== 'investigate') return;
     const previous = goal.stage || null;
-    goal.stage = stage;
-    this.logEvent('goal_progress', { goal: goal.type, from: previous, to: stage });
+    if (previous === stage && this.goal.task?.stage === stage) return;
+    this.goal.setStage(stage, now);
+    if (previous !== stage) {
+      this.logEvent('goal_progress', { goal: goal.type, from: previous, to: stage, taskId: this.goal.task?.id });
+    }
   }
 
   publishAllyAction(type, data) {
@@ -275,7 +290,10 @@ export class BotBrain {
       recentDecisionBlocked: 0
     };
 
-    for (const e of this.journal.entries) {
+    const newestFirst = this.journal.entries
+      .slice()
+      .sort((a, b) => b.time - a.time || b.sequence - a.sequence);
+    for (const e of newestFirst) {
       const age = now - e.time;
       if (e.type === 'intent_changed' && age < 10000) {
         ctx.intentChangesRecent++;
@@ -366,6 +384,10 @@ export class BotBrain {
       lastMedkitAgeMs: ageOf(this.lastMedkitTime),
       memoryLog: this.journal.serialize(now, 8),
       persistentGoal: this.goal.serialize(now),
+      groupTask: this.groupTask ? this.groupTask.serialize(now) : null,
+      searchPhase: this.searchPhase,
+      searchPhaseAgeMs: this.searchPhase ? Math.max(0, now - this.searchPhaseStart) : null,
+      searchTargetPos: this.searchTargetPos ? { ...this.searchTargetPos } : null,
       combatImprint: this.combatImprint.serialize(now),
       wasLowHealth: this.wasLowHealth
     };
@@ -439,6 +461,19 @@ export class BotBrain {
       this.journal.restore(normalizedMemory, now);
     }
     if (data.persistentGoal) this.goal.restore(data.persistentGoal, now);
+    if (data.groupTask) this.groupTask = AITask.restore(data.groupTask, now);
+    if (data.searchPhase) this.searchPhase = data.searchPhase;
+    else if (this.goal.active?.type === 'investigate') {
+      const stage = this.goal.task?.stage || this.goal.active.stage;
+      this.searchPhase = stage === 'listen' ? 'listen' : (stage ? 'investigate' : null);
+    }
+    if (data.searchPhaseAgeMs !== undefined && data.searchPhaseAgeMs !== null) this.searchPhaseStart = now - Math.max(0, data.searchPhaseAgeMs);
+    else if (this.searchPhase) this.searchPhaseStart = now;
+    if (data.searchTargetPos) this.searchTargetPos = { ...data.searchTargetPos };
+    if (this.goal.active?.type === 'investigate' && this.goal.task && !this.goal.task.terminal) {
+      if (this.searchPhase === 'listen' && this.goal.task.stage !== 'listen') this.goal.setStage('listen', now);
+      else if (this.searchPhase === 'investigate' && !['approach', 'sweep'].includes(this.goal.task.stage)) this.goal.setStage('approach', now);
+    }
     if (data.combatImprint) this.combatImprint.restore(data.combatImprint, now);
     if (data.wasLowHealth !== undefined) this.wasLowHealth = data.wasLowHealth;
     else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
@@ -479,6 +514,194 @@ export class BotBrain {
       return this.world.clock.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
     }
     return this.world.clock.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
+  }
+
+  syncGroupTask(situation, now) {
+    const gm = this.getGroupManager();
+    const group = gm?.getGroupForBot(this.entity) || null;
+    const role = group ? (group.roles.get(this.entity.id) || null) : null;
+    const taskType = role === GROUP_ROLE.SUPPRESS ? 'group_suppress' :
+      (role === GROUP_ROLE.ANCHOR ? 'group_anchor' : null);
+
+    if (!taskType || !group) {
+      if (this.groupTask && !this.groupTask.terminal) this.groupTask.cancel('role_or_group_lost', now);
+      if (gm) gm.releaseReservations(this.entity.id);
+      this.groupTask = null;
+      return null;
+    }
+
+    if (this.groupTask && (this.groupTask.type !== taskType || this.groupTask.context.groupId !== group.id)) {
+      if (!this.groupTask.terminal) this.groupTask.cancel('role_or_group_changed', now);
+      gm.releaseReservations(this.entity.id);
+      this.groupTask = null;
+    }
+
+    if (!this.groupTask || this.groupTask.terminal) {
+      const initialStage = role === GROUP_ROLE.SUPPRESS ? 'await_contact' : 'select_position';
+      this.groupTask = new AITask({
+        id: `${taskType}:${this.entity.id}:${now}`,
+        type: taskType,
+        goalType: 'group_duty',
+        status: TASK_STATE.ACTIVE,
+        stage: initialStage,
+        context: { groupId: group.id, role, position: null, target: null, positionFallback: false, positionReserved: false },
+        createdAt: now,
+        updatedAt: now
+      });
+    } else if (this.groupTask.status === TASK_STATE.SUSPENDED) {
+      this.groupTask.resume(now);
+      const position = this.groupTask.context.position;
+      if (this.groupTask.type === 'group_anchor' && position && !this.groupTask.context.positionFallback) {
+        if (gm.reserve(position, this.entity.id, now)) {
+          this.groupTask.context.positionReserved = true;
+        } else {
+          this.groupTask.context.position = null;
+          this.groupTask.context.positionReserved = false;
+          this.groupTask.setStage('select_position', now);
+        }
+      }
+    } else {
+      this.groupTask.start(now);
+    }
+
+    if (this.currentIntent === INTENT.FALL_BACK || situation.hpPercent < 0.2 || situation.suppression > 0.8) {
+      this.groupTask.suspend('urgent_survival', now);
+      gm.releaseReservations(this.entity.id);
+      this.groupTask.context.positionReserved = false;
+      return null;
+    }
+    if (situation.awarenessState !== 'combat') {
+      this.groupTask.suspend('no_active_combat', now);
+      gm.releaseReservations(this.entity.id);
+      this.groupTask.context.positionReserved = false;
+      return null;
+    }
+    return this.groupTask;
+  }
+
+  hasFlankSupport(now, situation) {
+    const actions = situation?.context?.recentAllyActions || [];
+    return actions.some((action) => action.type === GROUP_ACTION_TYPE.MOVING_FLANK &&
+      action.fromBotId !== this.entity.id && now - action.time <= 3000);
+  }
+
+  isSuppressiveFireJustified(now, situation) {
+    if (this.getGroupRole() !== GROUP_ROLE.SUPPRESS) return false;
+    if (this.currentIntent === INTENT.FALL_BACK) return false;
+    const profileWeapon = this.profile?.primaryWeapon || this.entity.profile?.primaryWeapon;
+    if (!['pkm', 'ak47'].includes(profileWeapon)) return false;
+    const weapon = this.entity.getActiveWeapon();
+    if (!weapon || !['pkm', 'ak47'].includes(weapon.id)) return false;
+    const last = this.lastSeenPlayerPos;
+    if (!last || !situation.lastSeenFresh || now - last.time > 1200) return false;
+    if ((last.conf ?? 0) < 0.85) return false;
+    if (situation.distance > weapon.range) return false;
+    if (this.hasLineOfSightTo(last.gx, last.gy)) return false;
+    if (!this.hasPenetrableSuppressiveLane(last.gx, last.gy)) return false;
+    if (!this.hasFlankSupport(now, situation)) return false;
+    const gm = this.getGroupManager();
+    if (gm && !gm.canShoot(this.entity, last.gx, last.gy, now)) return false;
+    return true;
+  }
+
+  hasPenetrableSuppressiveLane(targetGx, targetGy) {
+    const cells = this.world.grid.getLineCells(this.entity.gx, this.entity.gy, targetGx, targetGy);
+    const processed = new Set();
+    let resistance = 0;
+    for (const cell of cells) {
+      const obstacle = this.world.grid.getObstacleAtCell(cell.x, cell.y);
+      if (!obstacle || processed.has(obstacle.id)) continue;
+      processed.add(obstacle.id);
+      resistance += obstacle.obstacleResistance || 0;
+      if (resistance >= 1) return false;
+    }
+    return true;
+  }
+
+  executeSuppressGroupTask(now, situation) {
+    const task = this.groupTask;
+    if (!task) return;
+    if (situation.playerVisible && this.world.player?.isAlive) {
+      task.setStage('engage_visible', now);
+      this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
+      this.entity.updateSpriteRotation();
+      this.tryShoot(now, situation);
+      return;
+    }
+
+    if (this.isSuppressiveFireJustified(now, situation)) {
+      task.setStage('suppress', now);
+      this.trySuppressiveFire(now, situation);
+      return;
+    }
+
+    task.setStage('await_contact', now);
+    if (this.lastSeenPlayerPos && situation.lastSeenFresh) {
+      this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+      this.entity.updateSpriteRotation();
+    }
+  }
+
+  executeAnchorGroupTask(now, situation) {
+    const task = this.groupTask;
+    if (!task) return;
+    const visible = situation.playerVisible && this.world.player?.isAlive;
+    const target = visible ? { gx: this.world.player.gx, gy: this.world.player.gy } :
+      (situation.lastSeenFresh && this.lastSeenPlayerPos ?
+        { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null);
+    const oldTarget = task.context.target;
+    const targetMoved = target && oldTarget &&
+      Math.max(Math.abs(target.gx - oldTarget.gx), Math.abs(target.gy - oldTarget.gy)) >= 3;
+    const position = task.context.position;
+    const positionInvalid = position && !task.context.positionFallback &&
+      (!this.world.grid.isWalkable(position.gx, position.gy, this.entity) ||
+       this.getAdjacentCoverValue(position.gx, position.gy) < 0.25 ||
+       (target && !this.world.losCache.hasLineOfSight(this.world.grid, position.gx, position.gy, target.gx, target.gy, now)));
+
+    if (target && (!position || targetMoved || positionInvalid || task.stage === 'select_position' || task.stage === 'reassess')) {
+      const gm = this.getGroupManager();
+      gm?.releaseReservations(this.entity.id);
+      task.setStage('select_position', now);
+      const selected = this.findBestFiringPos(target.gx, target.gy);
+      task.context.target = { ...target };
+      task.context.position = selected ? { ...selected } : { gx: this.entity.gx, gy: this.entity.gy };
+      task.context.positionFallback = !selected;
+      task.context.positionReserved = !!selected;
+      task.setStage(selected ? 'move_to_position' : 'hold_position', now);
+    }
+
+    const anchor = task.context.position;
+    if (anchor && !task.context.positionFallback) {
+      const gm = this.getGroupManager();
+      if (gm && !gm.reserve(anchor, this.entity.id, now)) {
+        task.context.position = null;
+        task.context.positionReserved = false;
+        task.setStage('reassess', now);
+        return;
+      }
+      task.context.positionReserved = !!gm;
+    }
+    if (anchor && this.entity.getDistanceTo(anchor.gx, anchor.gy, 'chebyshev') > 1) {
+      task.setStage('move_to_position', now);
+      this.moveToward(anchor.gx, anchor.gy);
+      return;
+    }
+
+    task.setStage('hold_position', now);
+    this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
+    if (target) {
+      this.entity.smoothFaceTarget(target.gx, target.gy, now);
+      this.entity.updateSpriteRotation();
+    }
+    if (visible) this.tryShoot(now, situation);
+  }
+
+  executeGroupTask(now, situation) {
+    if (!this.groupTask) return false;
+    if (this.groupTask.type === 'group_suppress') this.executeSuppressGroupTask(now, situation);
+    else if (this.groupTask.type === 'group_anchor') this.executeAnchorGroupTask(now, situation);
+    else return false;
+    return true;
   }
 
   getGroupManager() {
@@ -866,6 +1089,19 @@ export class BotBrain {
     return true;
   }
 
+  initializeSearchPhase(now) {
+    if (this.searchPhase) return;
+    const goal = this.goal?.active;
+    if (goal?.type === 'investigate') {
+      const stage = this.goal.task?.stage || goal.stage;
+      this.searchPhase = stage === 'listen' || !stage ? 'listen' : 'investigate';
+      this.searchPhaseStart = now;
+    } else {
+      this.searchPhase = null;
+      this.searchPhaseStart = 0;
+    }
+  }
+
   setIntent(newIntent, now) {
     if (newIntent === this.currentIntent) return;
     if (!this.canChangeIntent(newIntent, now)) {
@@ -886,16 +1122,9 @@ export class BotBrain {
     this.intentExpiry = now + minDur + Math.random() * (maxDur - minDur);
     this.intentTarget = null;
 
-    if (!keepPath) {
-      this.currentPath = null;
-      this.pathIndex = 0;
-      this.pathExpiry = 0;
-    }
+    if (!keepPath) this.clearPath();
 
-    if (newIntent === INTENT.SEARCH) {
-      this.searchPhase = null;
-      this.searchPhaseStart = 0;
-    }
+    if (newIntent === INTENT.SEARCH) this.initializeSearchPhase(now);
 
     this.isAiming = false;
     this.aimStartTime = 0;
@@ -911,14 +1140,9 @@ export class BotBrain {
     const maxDur = AI_CONFIG.INTENT_MAX_DURATION_MS;
     this.intentExpiry = now + minDur + Math.random() * (maxDur - minDur);
     this.intentTarget = null;
-    this.currentPath = null;
-    this.pathIndex = 0;
-    this.pathExpiry = 0;
+    this.clearPath();
 
-    if (newIntent === INTENT.SEARCH) {
-      this.searchPhase = null;
-      this.searchPhaseStart = 0;
-    }
+    if (newIntent === INTENT.SEARCH) this.initializeSearchPhase(now);
 
     this.isAiming = false;
     this.aimStartTime = 0;
@@ -1431,34 +1655,73 @@ export class BotBrain {
     return true;
   }
 
+  recordTaskAttempt(result, stage, data = {}) {
+    const task = this.goal?.task;
+    if (!task || task.terminal) return null;
+    const now = this.world.clock.now();
+    task.recordAttempt(result, now, { stage, ...data });
+    return this.journal.recordTaskAttempt(task.id, stage, result, data, now);
+  }
+
+  clearPath() {
+    this.currentPath = null;
+    this.pathIndex = 0;
+    this.pathExpiry = 0;
+    this.currentPathTarget = null;
+  }
+
+  isSamePathTarget(tx, ty) {
+    if (!this.currentPathTarget) return false;
+    // Moving targets may drift by one cell while the bot follows a valid route.
+    // Larger changes indicate a materially different destination and require replanning.
+    return Math.max(
+      Math.abs(this.currentPathTarget.gx - tx),
+      Math.abs(this.currentPathTarget.gy - ty)
+    ) <= 1;
+  }
+
   moveToward(tx, ty) {
     const pathfinder = this.world.pathfinding;
+    const now = this.world.clock.now();
 
-    if (this.currentPath && this.pathExpiry > this.world.clock.now() && this.pathIndex < this.currentPath.length) {
+    if (this.currentPath && (!this.isSamePathTarget(tx, ty) || this.pathExpiry <= now)) {
+      const expired = this.pathExpiry <= now;
+      this.logEvent(expired ? 'path_expired' : 'path_retargeted', {
+        tx, ty,
+        previousTx: this.currentPathTarget?.gx,
+        previousTy: this.currentPathTarget?.gy,
+        reason: expired ? 'expired' : 'target_changed'
+      });
+      this.clearPath();
+    }
+
+    if (this.currentPath && this.pathIndex < this.currentPath.length) {
       const next = this.currentPath[this.pathIndex];
       if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
       if (this.pathIndex < this.currentPath.length) {
         const step = this.currentPath[this.pathIndex];
         if (!this.canMoveTo(step.gx, step.gy)) {
           this.logEvent('path_abandoned', { tx, ty, stepGx: step.gx, stepGy: step.gy, reason: 'step_blocked' });
-          this.currentPath = null;
-          this.pathIndex = 0;
-          this.pathExpiry = 0;
+          this.recordTaskAttempt('failed', 'path', { tx, ty, reason: 'step_blocked' });
+          this.clearPath();
         } else {
           this.moveTo(step.gx, step.gy);
           return;
         }
       } else {
-        this.currentPath = null;
-        this.pathIndex = 0;
+        this.clearPath();
       }
     }
 
-    const recentFailure = this.journal.recent(null, 8000).find((entry) =>
-      (entry.type === 'path_failed' || entry.type === 'path_abandoned') &&
-      entry.data.tx === tx && entry.data.ty === ty
+    const latestPathAttempt = this.journal.findRecent(null, (entry) =>
+      ['path_failed', 'path_abandoned', 'path_planned'].includes(entry.type) &&
+      entry.data.tx === tx && entry.data.ty === ty,
+      8000
     );
-    if (recentFailure) return;
+    if (latestPathAttempt && latestPathAttempt.type !== 'path_planned') {
+      this.logEvent('decision_blocked', { intent: this.currentIntent, reason: 'recent_path_failure', tx, ty, taskId: this.goal.task?.id || null });
+      return;
+    }
 
     const ctx = {
       targetGx: tx,
@@ -1471,15 +1734,21 @@ export class BotBrain {
       this.currentPath = path;
       this.pathIndex = 0;
       this.pathExpiry = this.computePathExpiry(path.length);
+      this.currentPathTarget = { gx: tx, gy: ty };
       this.logEvent('path_planned', { tx, ty, length: path.length });
+      this.recordTaskAttempt('planned', 'path', { tx, ty, length: path.length });
       const step = path[0];
       this.moveTo(step.gx, step.gy);
       return;
     }
 
+    this.clearPath();
     const step = pathfinder.stepToward(this.entity.gx, this.entity.gy, tx, ty, this.entity);
     if (step && this.canMoveTo(step.gx, step.gy)) this.moveTo(step.gx, step.gy);
-    else this.logEvent('path_failed', { tx, ty, reason: 'no_route' });
+    else {
+      this.logEvent('path_failed', { tx, ty, reason: 'no_route' });
+      this.recordTaskAttempt('failed', 'path', { tx, ty, reason: 'no_route' });
+    }
   }
 
   moveAwayFrom(tx, ty) {
@@ -1870,14 +2139,15 @@ export class BotBrain {
     return true;
   }
 
-  trySuppressiveFire(now) {
+  trySuppressiveFire(now, situation = null) {
+    if (!situation || !this.isSuppressiveFireJustified(now, situation)) return false;
     if (now - this.lastSuppressiveFireTime < SUPPRESSIVE_FIRE_COOLDOWN_MS) return false;
     if (!this.lastSeenPlayerPos) return false;
     if (now - this.lastSeenPlayerPos.time > 2000) return false;
 
     const weapon = this.entity.getActiveWeapon();
     if (!weapon) return false;
-    if (weapon.ammoId === 'rocket' || weapon.ammoId === 'pellet') return false;
+    if (!['pkm', 'ak47'].includes(weapon.id)) return false;
     if (this.entity.currentAmmo < weapon.magazineSize * 0.3) return false;
     if (this.entity.suppression > 0.5) return false;
     if (this.entity.isReloading) return false;
@@ -1922,6 +2192,7 @@ export class BotBrain {
     this.lastSuppressiveFireTime = now;
     this.lastShotTime = now;
     this.suppressiveAimStartTime = 0;
+    this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy, targetGx, targetGy, weaponId: weapon.id });
     return true;
   }
 
@@ -1967,6 +2238,7 @@ export class BotBrain {
 
     if (enteringCombat) {
       this.goal.suspend('combat', now);
+      this.logEvent('task_suspended', { taskId: this.goal.suspended?.task?.id, reason: 'combat' });
       this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
     } else if (leavingCombat) {
       const pos = this.lastCombatPosition || { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
@@ -1987,11 +2259,13 @@ export class BotBrain {
         returnToGoal: !!this.goal.suspended
       }, now);
       this.lastCombatPosition = null;
-      this.goal.resume(now);
+      const resumed = this.goal.resume(now);
+      if (resumed) this.logEvent('task_resumed', { taskId: this.goal.task?.id, reason: 'combat_ended' });
     }
     if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
 
     this.syncPersistentGoal(situation, now);
+    this.syncGroupTask(situation, now);
 
     this.wasInCombat = this.state === AI_STATE.COMBAT;
     this.wasPlayerVisible = situation.playerVisible;
@@ -2008,6 +2282,13 @@ export class BotBrain {
   }
 
   executeIntent(now, situation) {
+    if (this.currentIntent === INTENT.FALL_BACK && this.groupTask && this.groupTask.status === TASK_STATE.ACTIVE) {
+      this.groupTask.suspend('urgent_survival', now);
+    }
+    if (this.currentIntent !== INTENT.FALL_BACK && this.groupTask &&
+        this.groupTask.status === TASK_STATE.ACTIVE && situation.awarenessState === 'combat') {
+      if (this.executeGroupTask(now, situation)) return;
+    }
     if (this.currentIntent === INTENT.FALL_BACK) {
       this.executeFallBack(now, situation);
     } else if (this.currentIntent === INTENT.PUSH) {
@@ -2039,8 +2320,6 @@ export class BotBrain {
         this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
         this.entity.updateSpriteRotation();
         this.tryShoot(now, situation);
-      } else if (situation.lastSeenFresh) {
-        this.trySuppressiveFire(now);
       }
       return;
     }
@@ -2051,7 +2330,6 @@ export class BotBrain {
   executeFlankTask(now, situation) {
     const player = this.world.player;
     if (!player || !player.isAlive) {
-      if (this.lastSeenPlayerPos && situation.lastSeenFresh) this.trySuppressiveFire(now);
       return;
     }
 
@@ -2072,8 +2350,6 @@ export class BotBrain {
         this.entity.smoothFaceTarget(player.gx, player.gy, now);
         this.entity.updateSpriteRotation();
         this.tryShoot(now, situation);
-      } else if (situation.lastSeenFresh) {
-        this.trySuppressiveFire(now);
       }
       this.logEvent('flank_position_failed', { targetGx: player.gx, targetGy: player.gy });
       return;
@@ -2081,8 +2357,11 @@ export class BotBrain {
 
     const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, 'chebyshev');
     if (flankDistance > 1) {
-      this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+      const before = { gx: this.entity.gx, gy: this.entity.gy };
       this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+      if (this.entity.gx !== before.gx || this.entity.gy !== before.gy) {
+        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, { gx: this.entity.gx, gy: this.entity.gy, targetGx: this.flankPosition.gx, targetGy: this.flankPosition.gy });
+      }
       return;
     }
 
@@ -2100,7 +2379,6 @@ export class BotBrain {
         this.entity.faceTarget(last.gx, last.gy);
         this.entity.updateSpriteRotation();
       }
-      this.trySuppressiveFire(now);
     }
   }
 
@@ -2140,7 +2418,7 @@ export class BotBrain {
       }
       if (this.firingPosition) {
         const d = this.entity.getDistanceTo(this.firingPosition.gx, this.firingPosition.gy, 'chebyshev');
-        if (d > 1 && d < 6) {
+        if (d > 1) {
           this.moveToward(this.firingPosition.gx, this.firingPosition.gy);
           return;
         }
@@ -2164,29 +2442,18 @@ export class BotBrain {
       return;
     }
 
-    if (role === GROUP_ROLE.SUPPRESS) {
-      this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy });
-    } else if (role === GROUP_ROLE.ANCHOR) {
-      this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
-    }
-
     if (situation.playerVisible && player) {
       this.entity.smoothFaceTarget(player.gx, player.gy, now);
       this.entity.updateSpriteRotation();
       this.tryShoot(now, situation);
       if (this.tryThrowGrenade(now)) return;
-      if (now - this.lastStrafeTime > 1500 && Math.random() < this.personality.aggression) {
+      if (role !== GROUP_ROLE.ANCHOR && now - this.lastStrafeTime > 1500 && Math.random() < this.personality.aggression) {
         this.strafe(now);
       }
       return;
     }
 
     if (situation.lastSeenFresh) {
-      if (ctx && ctx.recentAllyAction && ctx.recentAllyAction.type === GROUP_ACTION_TYPE.MOVING_FLANK) {
-        if (this.trySuppressiveFire(now)) return;
-      } else {
-        if (this.trySuppressiveFire(now)) return;
-      }
       if (this.lastSeenPlayerPos) {
         this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
         this.entity.updateSpriteRotation();
@@ -2208,11 +2475,28 @@ export class BotBrain {
       return;
     }
 
+    // A combat interruption suspends the persistent goal (active becomes
+    // null) while tactical SEARCH may still run from fresh last-known data.
+    // Keep that transient search separate: it must not read or mutate the
+    // suspended task's stage/phase.
+    if (goal?.type !== 'investigate') {
+      const distance = this.entity.getDistanceTo(investigation.gx, investigation.gy, 'chebyshev');
+      if (distance > 1.5) {
+        this.moveToward(investigation.gx, investigation.gy);
+      } else {
+        this.entity.faceTarget(investigation.gx, investigation.gy);
+        this.entity.updateSpriteRotation();
+      }
+      return;
+    }
+
     if (!this.searchPhase) {
-      this.searchPhase = 'listen';
+      const savedStage = this.goal.task?.stage || goal.stage;
+      this.searchPhase = savedStage === 'listen' || !savedStage ? 'listen' : 'investigate';
       this.searchPhaseStart = now;
     }
-    this.setPersistentGoalStage(this.searchPhase === 'listen' ? 'listen' : 'approach', now);
+    if (this.searchPhase === 'listen') this.setPersistentGoalStage('listen', now);
+    else if (goal.stage !== 'sweep') this.setPersistentGoalStage('approach', now);
 
     const phaseElapsed = now - this.searchPhaseStart;
 
@@ -2231,20 +2515,56 @@ export class BotBrain {
     }
 
     const d = this.entity.getDistanceTo(investigation.gx, investigation.gy, 'chebyshev');
-    if (d > 1.5) {
+    const taskId = this.goal.task?.id;
+    const taskAttempts = taskId ? this.journal.recentTaskAttempts(taskId, 12000, now)
+      .filter((entry) => entry.data?.stage === 'path')
+      .sort((a, b) => a.time - b.time || a.sequence - b.sequence) : [];
+    const latestByTarget = new Map();
+    for (const entry of taskAttempts) {
+      latestByTarget.set(`${entry.data.tx},${entry.data.ty}`, entry.data);
+    }
+    const failedTargets = new Set(Array.from(latestByTarget.entries())
+      .filter(([, attempt]) => attempt.result === 'failed')
+      .map(([target]) => target));
+    const failedInvestigationRoute = failedTargets.has(`${investigation.gx},${investigation.gy}`);
+
+    const atSearchTarget = this.searchTargetPos &&
+      this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, 'chebyshev') <= 1;
+
+    if (d > 1.5 && failedInvestigationRoute && !(goal.stage === 'sweep' && atSearchTarget)) {
+      // The journal remembers failed destinations for this task. Select a
+      // different search point rather than retrying a known blocked route.
+      const currentAlternativeFailed = this.searchTargetPos &&
+        failedTargets.has(`${this.searchTargetPos.gx},${this.searchTargetPos.gy}`);
+      if (!this.searchTargetPos || currentAlternativeFailed ||
+          (this.searchTargetPos.gx === investigation.gx && this.searchTargetPos.gy === investigation.gy)) {
+        this.searchTargetPos = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const candidate = this.findSearchPosition(investigation);
+          if (!candidate || (candidate.gx === investigation.gx && candidate.gy === investigation.gy)) continue;
+          if (failedTargets.has(`${candidate.gx},${candidate.gy}`)) continue;
+          this.searchTargetPos = candidate;
+          this.recordTaskAttempt('rerouted', 'investigation_route', {
+            fromGx: investigation.gx, fromGy: investigation.gy,
+            toGx: candidate.gx, toGy: candidate.gy
+          });
+          break;
+        }
+      }
+      if (this.searchTargetPos) {
+        const alternativeDistance = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, 'chebyshev');
+        if (alternativeDistance > 1) this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
+        else this.setPersistentGoalStage('sweep', now);
+      }
+    } else if (d > 1.5 && goal.stage !== 'sweep') {
       this.moveToward(investigation.gx, investigation.gy);
     } else {
       this.setPersistentGoalStage('sweep', now);
-      if (!this.searchTargetPos) {
-        this.searchTargetPos = this.findSearchPosition(investigation);
-      }
+      if (!this.searchTargetPos) this.searchTargetPos = this.findSearchPosition(investigation);
       if (this.searchTargetPos) {
         const sd = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, 'chebyshev');
-        if (sd > 1) {
-          this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
-        } else {
-          this.searchTargetPos = this.findSearchPosition();
-        }
+        if (sd > 1) this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
+        else this.searchTargetPos = this.findSearchPosition(investigation);
       }
     }
   }

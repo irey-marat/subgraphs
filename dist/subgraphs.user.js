@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         subgraphs
 // @namespace    GW Micro Redesign
-// @version      2026-12-09
+// @version      2026-12-11
 // @description  Subgraphs/Недографы
 // @match        https://www.gwars.io/help/
 // @grant        none
@@ -690,7 +690,7 @@
   const GROUP_CONFIG = {
     GROUP_RANGE: 14,
     MAX_FLANKERS: 1,
-    MAX_SUPPRESSORS: 3,
+    MAX_SUPPRESSORS: 1,
     RESERVATION_DURATION_MS: 4e3,
     SHARED_LAST_SEEN_CONF_THRESHOLD: 0.75,
     SHOOTER_WINDOW_MS: 400,
@@ -2103,26 +2103,39 @@
       }
       const aliveIds = new Set(bots.map((bot) => bot.id));
       for (const id of group.roles.keys()) if (!aliveIds.has(id)) group.roles.delete(id);
-      const assigned = /* @__PURE__ */ new Set([...group.roles.keys()]);
+      const weaponProfile = (bot) => {
+        return bot.botBrain.profile?.primaryWeapon || bot.profile?.primaryWeapon || bot.currentWeaponId || "";
+      };
       const scored = bots.map((bot) => {
         const p = bot.botBrain.personality || {};
-        const weapon = bot.getActiveWeapon();
-        const weaponId = weapon ? weapon.id : "";
+        const weaponId = weaponProfile(bot);
         const inCover = !!bot.botBrain.coverPosition;
+        const suppressEligible = ["pkm", "ak47"].includes(weaponId);
+        const flankEligible = ["ak47", "ppsh41", "saiga12"].includes(weaponId);
         return {
           bot,
-          suppressScore: (p.aggression || 0) + (weaponId === "pkm" ? 1.5 : 0) + (weaponId === "ak47" ? 0.8 : 0) + (weaponId === "ppsh41" ? 0.5 : 0) + (inCover ? 0.5 : 0),
-          flankScore: (p.aggression || 0) * 0.8 + (weaponId === "saiga12" ? 1.2 : 0) + (weaponId === "ppsh41" ? 0.8 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
-          anchorScore: (p.discipline || 0) * 1.2 + (weaponId === "svd" ? 1.2 : 0) + (inCover ? 1 : 0)
+          suppressEligible,
+          flankEligible,
+          anchorOnly: ["svd", "rocket_launcher"].includes(weaponId),
+          suppressScore: (p.aggression || 0) + (weaponId === "pkm" ? 2 : 0) + (weaponId === "ak47" ? 0.7 : 0) + (inCover ? 0.5 : 0),
+          flankScore: (p.aggression || 0) * 0.8 + (weaponId === "saiga12" ? 1.2 : 0) + (weaponId === "ppsh41" ? 0.8 : 0) + (weaponId === "ak47" ? 0.5 : 0) + ((p.caution ?? 1) < 0.4 ? 0.5 : 0),
+          anchorScore: (p.discipline || 0) * 1.2 + (weaponId === "svd" ? 2 : 0) + (weaponId === "rocket_launcher" ? 1.5 : 0) + (inCover ? 1 : 0)
         };
       });
+      for (const entry of scored) {
+        const role = group.roles.get(entry.bot.id);
+        if (role === GROUP_ROLE.SUPPRESS && !entry.suppressEligible || role === GROUP_ROLE.FLANK && !entry.flankEligible || entry.anchorOnly && role !== GROUP_ROLE.ANCHOR) {
+          group.roles.delete(entry.bot.id);
+        }
+      }
+      const assigned = /* @__PURE__ */ new Set([...group.roles.keys()]);
       const counts = () => {
         const result = { [GROUP_ROLE.ANCHOR]: 0, [GROUP_ROLE.FLANK]: 0, [GROUP_ROLE.SUPPRESS]: 0 };
         for (const role of group.roles.values()) if (result[role] !== void 0) result[role]++;
         return result;
       };
       const assignBest = (scoreKey, role) => {
-        const candidate = scored.filter((entry) => !assigned.has(entry.bot.id)).sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
+        const candidate = scored.filter((entry) => !assigned.has(entry.bot.id) && (role !== GROUP_ROLE.SUPPRESS || entry.suppressEligible) && (role !== GROUP_ROLE.FLANK || entry.flankEligible) && (!entry.anchorOnly || role === GROUP_ROLE.ANCHOR)).sort((a, b) => b[scoreKey] - a[scoreKey] || String(a.bot.id).localeCompare(String(b.bot.id)))[0];
         if (!candidate) return false;
         group.roles.set(candidate.bot.id, role);
         assigned.add(candidate.bot.id);
@@ -2194,6 +2207,13 @@
       if (existing && existing.until > now && existing.botId !== botId) return false;
       group.reservations.set(key, { botId, until: now + GROUP_CONFIG.RESERVATION_DURATION_MS });
       return true;
+    }
+    releaseReservations(botId) {
+      for (const group of this.groups.values()) {
+        for (const [key, reservation] of group.reservations) {
+          if (reservation.botId === botId) group.reservations.delete(key);
+        }
+      }
     }
     isReserved(cell, botId, now) {
       const group = this.getGroupForBot({ id: botId });
@@ -2279,10 +2299,14 @@
       const fingerprint = this.fingerprint(type, data);
       const existing = this.entries.find((entry2) => entry2.fingerprint === fingerprint);
       if (existing) {
+        const index = this.entries.indexOf(existing);
+        if (index >= 0) this.entries.splice(index, 1);
         existing.time = now;
         existing.ttl = ttl;
         existing.count = (existing.count || 1) + 1;
         existing.data = data;
+        existing.sequence = this.nextSequence++;
+        this.entries.push(existing);
         return existing;
       }
       const entry = { type, time: now, data, ttl, fingerprint, sequence: this.nextSequence++, count: 1 };
@@ -2296,13 +2320,31 @@
       return entry;
     }
     fingerprint(type, data) {
-      const keys = ["type", "gx", "gy", "tx", "ty", "fromGx", "fromGy", "targetId", "intent", "to", "reason"];
+      const keys = ["type", "gx", "gy", "tx", "ty", "fromGx", "fromGy", "targetId", "intent", "to", "reason", "taskId", "stage", "result", "toGx", "toGy"];
       const stable = {};
       for (const key of keys) {
         if (data?.[key] !== void 0) stable[key] = data[key];
         else if (data?.data?.[key] !== void 0) stable[key] = data.data[key];
       }
       return `${type}:${JSON.stringify(stable)}`;
+    }
+    findRecent(type, predicate = null, ageMs = Infinity, now = this.now()) {
+      return this.recent(type, ageMs, now).filter((entry) => !predicate || predicate(entry)).sort((a, b) => b.time - a.time || b.sequence - a.sequence)[0] || null;
+    }
+    recordTaskAttempt(taskId, stage, result, data = {}, now = this.now(), ttl = 12e3) {
+      return this.add("task_attempt", { taskId, stage, result, ...data }, ttl, now);
+    }
+    recentTaskAttempts(taskId, ageMs = 12e3, now = this.now()) {
+      return this.recent("task_attempt", ageMs, now).filter((entry) => entry.data?.taskId === taskId);
+    }
+    hasRecentTaskFailure(taskId, stage = null, ageMs = 8e3, now = this.now()) {
+      const latest = this.findRecent(
+        "task_attempt",
+        (entry) => entry.data?.taskId === taskId && (!stage || entry.data?.stage === stage),
+        ageMs,
+        now
+      );
+      return latest?.data?.result === "failed";
     }
     priority(type) {
       if (type === "damage_taken" || type === "cover_failed" || type === "target_acquired") return 4;
@@ -2319,7 +2361,8 @@
       return this.prune(now).filter((entry) => (!type || entry.type === type) && now - entry.time < ageMs);
     }
     serialize(now = this.now(), limit = 8) {
-      return this.entries.slice(-limit).map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
+      const newest = this.entries.slice().sort((a, b) => b.time - a.time || b.sequence - a.sequence).slice(0, limit).sort((a, b) => a.time - b.time || a.sequence - b.sequence);
+      return newest.map(({ time, ...entry }) => ({ ...entry, ageMs: Math.max(0, now - time) }));
     }
     restore(data, now = this.now()) {
       if (!Array.isArray(data)) return;
@@ -2334,32 +2377,210 @@
       this.nextSequence = Math.max(this.nextSequence, ...this.entries.map((entry) => entry.sequence + 1), 1);
     }
   }
+  const TERMINAL_STATES = /* @__PURE__ */ new Set(["completed", "failed", "cancelled"]);
+  const TASK_STATE = Object.freeze({
+    PENDING: "pending",
+    ACTIVE: "active",
+    SUSPENDED: "suspended",
+    COMPLETED: "completed",
+    FAILED: "failed",
+    CANCELLED: "cancelled"
+  });
+  class AITask {
+    constructor({
+      id = null,
+      type = "generic",
+      goalType = type,
+      status = TASK_STATE.PENDING,
+      stage = null,
+      context = {},
+      attempts = 0,
+      createdAt = 0,
+      updatedAt = createdAt,
+      lastResult = null,
+      suspensionReason = null
+    } = {}) {
+      this.id = id || `${type}:${createdAt}`;
+      this.type = type;
+      this.goalType = goalType;
+      this.status = status;
+      this.stage = stage;
+      this.context = { ...context };
+      this.attempts = Math.max(0, attempts | 0);
+      this.createdAt = createdAt;
+      this.updatedAt = updatedAt;
+      this.lastResult = lastResult;
+      this.suspensionReason = suspensionReason;
+    }
+    get terminal() {
+      return TERMINAL_STATES.has(this.status);
+    }
+    start(now = this.updatedAt) {
+      if (this.terminal) return false;
+      this.status = TASK_STATE.ACTIVE;
+      this.updatedAt = now;
+      this.suspensionReason = null;
+      return true;
+    }
+    setStage(stage, now = this.updatedAt) {
+      if (this.terminal || !stage) return false;
+      if (this.stage === stage) return false;
+      this.stage = stage;
+      this.status = TASK_STATE.ACTIVE;
+      this.updatedAt = now;
+      this.suspensionReason = null;
+      return true;
+    }
+    recordAttempt(result, now = this.updatedAt, details = null) {
+      if (this.terminal) return false;
+      this.attempts++;
+      this.lastResult = { result, at: now, details: details ? { ...details } : null };
+      this.updatedAt = now;
+      return true;
+    }
+    suspend(reason = "interrupted", now = this.updatedAt) {
+      if (this.terminal || this.status === TASK_STATE.SUSPENDED) return false;
+      this.status = TASK_STATE.SUSPENDED;
+      this.suspensionReason = reason;
+      this.updatedAt = now;
+      return true;
+    }
+    resume(now = this.updatedAt) {
+      if (this.terminal || this.status !== TASK_STATE.SUSPENDED) return false;
+      this.status = TASK_STATE.ACTIVE;
+      this.suspensionReason = null;
+      this.updatedAt = now;
+      return true;
+    }
+    complete(now = this.updatedAt, details = null) {
+      return this.finish(TASK_STATE.COMPLETED, "completed", now, details);
+    }
+    fail(reason = "failed", now = this.updatedAt, details = null) {
+      return this.finish(TASK_STATE.FAILED, reason, now, details);
+    }
+    cancel(reason = "cancelled", now = this.updatedAt, details = null) {
+      return this.finish(TASK_STATE.CANCELLED, reason, now, details);
+    }
+    finish(status, result, now, details) {
+      if (this.terminal) return false;
+      this.status = status;
+      this.updatedAt = now;
+      this.lastResult = { result, at: now, details: details ? { ...details } : null };
+      this.suspensionReason = null;
+      return true;
+    }
+    serialize(now = this.updatedAt) {
+      return {
+        id: this.id,
+        type: this.type,
+        goalType: this.goalType,
+        status: this.status,
+        stage: this.stage,
+        context: { ...this.context },
+        attempts: this.attempts,
+        createdAgeMs: Math.max(0, now - this.createdAt),
+        updatedAgeMs: Math.max(0, now - this.updatedAt),
+        lastResult: this.lastResult ? {
+          ...this.lastResult,
+          ageMs: Math.max(0, now - this.lastResult.at),
+          at: void 0
+        } : null,
+        suspensionReason: this.suspensionReason
+      };
+    }
+    static restore(data, now = 0) {
+      if (!data) return null;
+      const lastResult = data.lastResult ? {
+        ...data.lastResult,
+        at: now - Math.max(0, data.lastResult.ageMs || 0)
+      } : null;
+      if (lastResult) delete lastResult.ageMs;
+      return new AITask({
+        ...data,
+        createdAt: now - Math.max(0, data.createdAgeMs || 0),
+        updatedAt: now - Math.max(0, data.updatedAgeMs || 0),
+        lastResult
+      });
+    }
+  }
   class PersistentGoal {
     constructor(initial = { type: "patrol" }, now = () => performance.now()) {
       this.now = now;
+      this.nextTaskSequence = 1;
       this.active = initial ? { ...initial, startedAt: initial.startedAt ?? this.now() } : null;
+      this.task = this.active ? this.createTask(this.active, this.active.startedAt) : null;
       this.suspended = null;
+    }
+    goalContext(goal) {
+      const context = { ...goal };
+      delete context.startedAt;
+      delete context.resumedAt;
+      return context;
+    }
+    createTask(goal, now = this.now()) {
+      return new AITask({
+        id: `${goal.type}:${goal.sectorId ?? "world"}:${now}:${this.nextTaskSequence++}`,
+        type: goal.taskType || goal.type,
+        goalType: goal.type,
+        status: TASK_STATE.ACTIVE,
+        stage: goal.stage || (goal.type === "investigate" ? "listen" : "patrol"),
+        context: this.goalContext(goal),
+        createdAt: now,
+        updatedAt: now
+      });
     }
     set(goal, now = this.now()) {
       if (!goal || !goal.type) return false;
+      if (this.task && !this.task.terminal) this.task.cancel("goal_replaced", now);
+      if (this.suspended?.task && !this.suspended.task.terminal) this.suspended.task.cancel("goal_replaced", now);
       this.active = { ...goal, startedAt: now };
+      this.task = this.createTask(this.active, now);
       this.suspended = null;
+      return true;
+    }
+    setStage(stage, now = this.now()) {
+      if (!this.active || !stage) return false;
+      this.active.stage = stage;
+      if (this.task) {
+        this.task.setStage(stage, now);
+        this.task.context = this.goalContext(this.active);
+      }
+      return true;
+    }
+    complete(reason = "completed", now = this.now(), details = null) {
+      if (!this.active) return false;
+      if (this.task) this.task.complete(now, { reason, ...details || {} });
+      this.active = null;
+      return true;
+    }
+    fail(reason = "failed", now = this.now(), details = null) {
+      if (!this.active) return false;
+      if (this.task) this.task.fail(reason, now, details);
+      this.active = null;
       return true;
     }
     suspend(reason, now = this.now()) {
       if (!this.active) return false;
-      this.suspended = { goal: this.active, reason, suspendedAt: now };
+      if (this.task) this.task.suspend(reason, now);
+      this.suspended = { goal: this.active, task: this.task, reason, suspendedAt: now };
       this.active = null;
+      this.task = null;
       return true;
     }
     resume(now = this.now()) {
       if (!this.suspended) return false;
       this.active = { ...this.suspended.goal, resumedAt: now };
+      this.task = this.suspended.task;
+      if (!this.task || this.task.terminal) this.task = this.createTask(this.active, now);
+      else if (this.task.status === TASK_STATE.SUSPENDED) this.task.resume(now);
       this.suspended = null;
       return true;
     }
-    clear() {
+    clear(reason = "cleared", now = this.now()) {
+      if (this.task && !this.task.terminal) this.task.cancel(reason, now);
+      if (this.suspended?.task && !this.suspended.task.terminal) this.suspended.task.cancel(reason, now);
       this.active = null;
+      this.task = null;
       this.suspended = null;
     }
     serialize(now = this.now()) {
@@ -2376,7 +2597,7 @@
       };
       const active = serializeGoal(this.active);
       const suspended = this.suspended ? { ...this.suspended, suspendedAgeMs: Math.max(0, now - this.suspended.suspendedAt), goal: serializeGoal(this.suspended.goal) } : null;
-      return { active, suspended };
+      return { active, task: this.task?.serialize(now) || null, suspended: suspended ? { ...suspended, task: this.suspended.task?.serialize(now) || null } : null, nextTaskSequence: this.nextTaskSequence };
     }
     restore(data, now = this.now()) {
       if (!data) return;
@@ -2389,8 +2610,30 @@
         return restored;
       };
       this.active = restoreGoal(data.active);
-      this.suspended = data.suspended ? { ...data.suspended, suspendedAt: now - Math.max(0, data.suspended.suspendedAgeMs || 0), goal: restoreGoal(data.suspended.goal) } : null;
-      if (!this.active && !this.suspended) this.active = { type: "patrol", startedAt: now };
+      this.nextTaskSequence = Math.max(1, data.nextTaskSequence || 1);
+      this.task = AITask.restore(data.task, now);
+      this.suspended = data.suspended ? {
+        ...data.suspended,
+        suspendedAt: now - Math.max(0, data.suspended.suspendedAgeMs || 0),
+        goal: restoreGoal(data.suspended.goal),
+        task: AITask.restore(data.suspended.task, now)
+      } : null;
+      const taskIds = [this.task?.id, this.suspended?.task?.id].filter(Boolean);
+      for (const id of taskIds) {
+        const parts = id.split(":");
+        const suffix = Number(parts[parts.length - 1]);
+        if (Number.isFinite(suffix)) this.nextTaskSequence = Math.max(this.nextTaskSequence, suffix + 1);
+      }
+      if (this.active && (!this.task || this.task.terminal)) this.task = this.createTask(this.active, this.active.startedAt ?? now);
+      else if (this.active && this.task) {
+        if (this.task.status === TASK_STATE.SUSPENDED) this.task.resume(now);
+        else if (this.task.status === TASK_STATE.PENDING) this.task.start(now);
+        this.task.context = this.goalContext(this.active);
+      }
+      if (!this.active && !this.suspended) {
+        this.active = { type: "patrol", startedAt: now };
+        this.task = this.createTask(this.active, now);
+      }
     }
   }
   const DEFAULT_TTL_MS = 15e3;
@@ -2523,6 +2766,7 @@
       this.flankPosition = null;
       this.flankTargetAnchor = null;
       this.flankRetryAfter = 0;
+      this.groupTask = null;
       this.searchPhase = null;
       this.searchPhaseStart = 0;
       this.interest = 0;
@@ -2556,6 +2800,7 @@
       this.currentPath = null;
       this.pathIndex = 0;
       this.pathExpiry = 0;
+      this.currentPathTarget = null;
       this.lostTargetTime = 0;
       this.searchTargetPos = null;
       this.wasInCombat = false;
@@ -2580,8 +2825,10 @@
         const sameInvestigation = current?.type === "investigate" && current.sectorId === this.world.currentSectorId && current.evidence === evidence && Math.max(Math.abs(current.targetGx - target.gx), Math.abs(current.targetGy - target.gy)) < 3;
         if (sameInvestigation) {
           current.confidence = contact.conf || contact.score || current.confidence || 0.25;
+          if (this.goal.task) this.goal.task.context = this.goal.goalContext(current);
         } else {
           const wasInvestigating = current?.type === "investigate";
+          const replacedTaskId = this.goal.task?.id || null;
           this.goal.set({
             type: "investigate",
             sectorId: this.world.currentSectorId,
@@ -2594,6 +2841,9 @@
           this.searchPhase = null;
           this.searchPhaseStart = 0;
           this.searchTargetPos = null;
+          this.clearPath();
+          if (replacedTaskId) this.logEvent("task_cancelled", { taskId: replacedTaskId, reason: "goal_retargeted" });
+          this.logEvent("task_started", { taskId: this.goal.task?.id, taskType: this.goal.task?.type, goal: "investigate" });
           this.logEvent(wasInvestigating ? "goal_retargeted" : "goal_started", {
             goal: "investigate",
             targetGx: target.gx,
@@ -2604,11 +2854,15 @@
         return;
       }
       if (this.goal.active?.type === "investigate") {
+        const completedGoal = this.goal.active;
+        const completedTask = this.goal.task;
+        this.goal.complete("evidence_expired", now, { targetGx: completedGoal.targetGx, targetGy: completedGoal.targetGy });
+        this.logEvent("task_completed", { taskId: completedTask?.id, taskType: completedTask?.type, reason: "evidence_expired" });
         this.logEvent("goal_completed", {
           goal: "investigate",
           reason: "evidence_expired",
-          targetGx: this.goal.active.targetGx,
-          targetGy: this.goal.active.targetGy
+          targetGx: completedGoal.targetGx,
+          targetGy: completedGoal.targetGy
         });
         this.goal.set({ type: "patrol", sectorId: this.world.currentSectorId }, now);
         this.searchPhase = null;
@@ -2623,10 +2877,13 @@
     }
     setPersistentGoalStage(stage, now = this.world.clock.now()) {
       const goal = this.goal?.active;
-      if (!goal || goal.type !== "investigate" || goal.stage === stage) return;
+      if (!goal || goal.type !== "investigate") return;
       const previous = goal.stage || null;
-      goal.stage = stage;
-      this.logEvent("goal_progress", { goal: goal.type, from: previous, to: stage });
+      if (previous === stage && this.goal.task?.stage === stage) return;
+      this.goal.setStage(stage, now);
+      if (previous !== stage) {
+        this.logEvent("goal_progress", { goal: goal.type, from: previous, to: stage, taskId: this.goal.task?.id });
+      }
     }
     publishAllyAction(type, data) {
       const now = this.world.clock.now();
@@ -2654,7 +2911,8 @@
         recentAllyActions: [],
         recentDecisionBlocked: 0
       };
-      for (const e of this.journal.entries) {
+      const newestFirst = this.journal.entries.slice().sort((a, b) => b.time - a.time || b.sequence - a.sequence);
+      for (const e of newestFirst) {
         const age = now - e.time;
         if (e.type === "intent_changed" && age < 1e4) {
           ctx.intentChangesRecent++;
@@ -2735,6 +2993,10 @@
         lastMedkitAgeMs: ageOf(this.lastMedkitTime),
         memoryLog: this.journal.serialize(now, 8),
         persistentGoal: this.goal.serialize(now),
+        groupTask: this.groupTask ? this.groupTask.serialize(now) : null,
+        searchPhase: this.searchPhase,
+        searchPhaseAgeMs: this.searchPhase ? Math.max(0, now - this.searchPhaseStart) : null,
+        searchTargetPos: this.searchTargetPos ? { ...this.searchTargetPos } : null,
         combatImprint: this.combatImprint.serialize(now),
         wasLowHealth: this.wasLowHealth
       };
@@ -2806,6 +3068,19 @@
         this.journal.restore(normalizedMemory, now);
       }
       if (data.persistentGoal) this.goal.restore(data.persistentGoal, now);
+      if (data.groupTask) this.groupTask = AITask.restore(data.groupTask, now);
+      if (data.searchPhase) this.searchPhase = data.searchPhase;
+      else if (this.goal.active?.type === "investigate") {
+        const stage = this.goal.task?.stage || this.goal.active.stage;
+        this.searchPhase = stage === "listen" ? "listen" : stage ? "investigate" : null;
+      }
+      if (data.searchPhaseAgeMs !== void 0 && data.searchPhaseAgeMs !== null) this.searchPhaseStart = now - Math.max(0, data.searchPhaseAgeMs);
+      else if (this.searchPhase) this.searchPhaseStart = now;
+      if (data.searchTargetPos) this.searchTargetPos = { ...data.searchTargetPos };
+      if (this.goal.active?.type === "investigate" && this.goal.task && !this.goal.task.terminal) {
+        if (this.searchPhase === "listen" && this.goal.task.stage !== "listen") this.goal.setStage("listen", now);
+        else if (this.searchPhase === "investigate" && !["approach", "sweep"].includes(this.goal.task.stage)) this.goal.setStage("approach", now);
+      }
       if (data.combatImprint) this.combatImprint.restore(data.combatImprint, now);
       if (data.wasLowHealth !== void 0) this.wasLowHealth = data.wasLowHealth;
       else this.wasLowHealth = this.entity.hp / this.entity.maxHp < 0.2;
@@ -2839,6 +3114,170 @@
         return this.world.clock.now() + PATH_EXPIRY_SHORT_MIN + Math.random() * (PATH_EXPIRY_SHORT_MAX - PATH_EXPIRY_SHORT_MIN);
       }
       return this.world.clock.now() + PATH_EXPIRY_LONG_MIN + Math.random() * (PATH_EXPIRY_LONG_MAX - PATH_EXPIRY_LONG_MIN);
+    }
+    syncGroupTask(situation, now) {
+      const gm = this.getGroupManager();
+      const group = gm?.getGroupForBot(this.entity) || null;
+      const role = group ? group.roles.get(this.entity.id) || null : null;
+      const taskType = role === GROUP_ROLE.SUPPRESS ? "group_suppress" : role === GROUP_ROLE.ANCHOR ? "group_anchor" : null;
+      if (!taskType || !group) {
+        if (this.groupTask && !this.groupTask.terminal) this.groupTask.cancel("role_or_group_lost", now);
+        if (gm) gm.releaseReservations(this.entity.id);
+        this.groupTask = null;
+        return null;
+      }
+      if (this.groupTask && (this.groupTask.type !== taskType || this.groupTask.context.groupId !== group.id)) {
+        if (!this.groupTask.terminal) this.groupTask.cancel("role_or_group_changed", now);
+        gm.releaseReservations(this.entity.id);
+        this.groupTask = null;
+      }
+      if (!this.groupTask || this.groupTask.terminal) {
+        const initialStage = role === GROUP_ROLE.SUPPRESS ? "await_contact" : "select_position";
+        this.groupTask = new AITask({
+          id: `${taskType}:${this.entity.id}:${now}`,
+          type: taskType,
+          goalType: "group_duty",
+          status: TASK_STATE.ACTIVE,
+          stage: initialStage,
+          context: { groupId: group.id, role, position: null, target: null, positionFallback: false, positionReserved: false },
+          createdAt: now,
+          updatedAt: now
+        });
+      } else if (this.groupTask.status === TASK_STATE.SUSPENDED) {
+        this.groupTask.resume(now);
+        const position = this.groupTask.context.position;
+        if (this.groupTask.type === "group_anchor" && position && !this.groupTask.context.positionFallback) {
+          if (gm.reserve(position, this.entity.id, now)) {
+            this.groupTask.context.positionReserved = true;
+          } else {
+            this.groupTask.context.position = null;
+            this.groupTask.context.positionReserved = false;
+            this.groupTask.setStage("select_position", now);
+          }
+        }
+      } else {
+        this.groupTask.start(now);
+      }
+      if (this.currentIntent === INTENT.FALL_BACK || situation.hpPercent < 0.2 || situation.suppression > 0.8) {
+        this.groupTask.suspend("urgent_survival", now);
+        gm.releaseReservations(this.entity.id);
+        this.groupTask.context.positionReserved = false;
+        return null;
+      }
+      if (situation.awarenessState !== "combat") {
+        this.groupTask.suspend("no_active_combat", now);
+        gm.releaseReservations(this.entity.id);
+        this.groupTask.context.positionReserved = false;
+        return null;
+      }
+      return this.groupTask;
+    }
+    hasFlankSupport(now, situation) {
+      const actions = situation?.context?.recentAllyActions || [];
+      return actions.some((action) => action.type === GROUP_ACTION_TYPE.MOVING_FLANK && action.fromBotId !== this.entity.id && now - action.time <= 3e3);
+    }
+    isSuppressiveFireJustified(now, situation) {
+      if (this.getGroupRole() !== GROUP_ROLE.SUPPRESS) return false;
+      if (this.currentIntent === INTENT.FALL_BACK) return false;
+      const profileWeapon = this.profile?.primaryWeapon || this.entity.profile?.primaryWeapon;
+      if (!["pkm", "ak47"].includes(profileWeapon)) return false;
+      const weapon = this.entity.getActiveWeapon();
+      if (!weapon || !["pkm", "ak47"].includes(weapon.id)) return false;
+      const last = this.lastSeenPlayerPos;
+      if (!last || !situation.lastSeenFresh || now - last.time > 1200) return false;
+      if ((last.conf ?? 0) < 0.85) return false;
+      if (situation.distance > weapon.range) return false;
+      if (this.hasLineOfSightTo(last.gx, last.gy)) return false;
+      if (!this.hasPenetrableSuppressiveLane(last.gx, last.gy)) return false;
+      if (!this.hasFlankSupport(now, situation)) return false;
+      const gm = this.getGroupManager();
+      if (gm && !gm.canShoot(this.entity, last.gx, last.gy, now)) return false;
+      return true;
+    }
+    hasPenetrableSuppressiveLane(targetGx, targetGy) {
+      const cells = this.world.grid.getLineCells(this.entity.gx, this.entity.gy, targetGx, targetGy);
+      const processed = /* @__PURE__ */ new Set();
+      let resistance = 0;
+      for (const cell of cells) {
+        const obstacle = this.world.grid.getObstacleAtCell(cell.x, cell.y);
+        if (!obstacle || processed.has(obstacle.id)) continue;
+        processed.add(obstacle.id);
+        resistance += obstacle.obstacleResistance || 0;
+        if (resistance >= 1) return false;
+      }
+      return true;
+    }
+    executeSuppressGroupTask(now, situation) {
+      const task = this.groupTask;
+      if (!task) return;
+      if (situation.playerVisible && this.world.player?.isAlive) {
+        task.setStage("engage_visible", now);
+        this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
+        this.entity.updateSpriteRotation();
+        this.tryShoot(now, situation);
+        return;
+      }
+      if (this.isSuppressiveFireJustified(now, situation)) {
+        task.setStage("suppress", now);
+        this.trySuppressiveFire(now, situation);
+        return;
+      }
+      task.setStage("await_contact", now);
+      if (this.lastSeenPlayerPos && situation.lastSeenFresh) {
+        this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
+        this.entity.updateSpriteRotation();
+      }
+    }
+    executeAnchorGroupTask(now, situation) {
+      const task = this.groupTask;
+      if (!task) return;
+      const visible = situation.playerVisible && this.world.player?.isAlive;
+      const target = visible ? { gx: this.world.player.gx, gy: this.world.player.gy } : situation.lastSeenFresh && this.lastSeenPlayerPos ? { gx: this.lastSeenPlayerPos.gx, gy: this.lastSeenPlayerPos.gy } : null;
+      const oldTarget = task.context.target;
+      const targetMoved = target && oldTarget && Math.max(Math.abs(target.gx - oldTarget.gx), Math.abs(target.gy - oldTarget.gy)) >= 3;
+      const position = task.context.position;
+      const positionInvalid = position && !task.context.positionFallback && (!this.world.grid.isWalkable(position.gx, position.gy, this.entity) || this.getAdjacentCoverValue(position.gx, position.gy) < 0.25 || target && !this.world.losCache.hasLineOfSight(this.world.grid, position.gx, position.gy, target.gx, target.gy, now));
+      if (target && (!position || targetMoved || positionInvalid || task.stage === "select_position" || task.stage === "reassess")) {
+        const gm = this.getGroupManager();
+        gm?.releaseReservations(this.entity.id);
+        task.setStage("select_position", now);
+        const selected = this.findBestFiringPos(target.gx, target.gy);
+        task.context.target = { ...target };
+        task.context.position = selected ? { ...selected } : { gx: this.entity.gx, gy: this.entity.gy };
+        task.context.positionFallback = !selected;
+        task.context.positionReserved = !!selected;
+        task.setStage(selected ? "move_to_position" : "hold_position", now);
+      }
+      const anchor = task.context.position;
+      if (anchor && !task.context.positionFallback) {
+        const gm = this.getGroupManager();
+        if (gm && !gm.reserve(anchor, this.entity.id, now)) {
+          task.context.position = null;
+          task.context.positionReserved = false;
+          task.setStage("reassess", now);
+          return;
+        }
+        task.context.positionReserved = !!gm;
+      }
+      if (anchor && this.entity.getDistanceTo(anchor.gx, anchor.gy, "chebyshev") > 1) {
+        task.setStage("move_to_position", now);
+        this.moveToward(anchor.gx, anchor.gy);
+        return;
+      }
+      task.setStage("hold_position", now);
+      this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
+      if (target) {
+        this.entity.smoothFaceTarget(target.gx, target.gy, now);
+        this.entity.updateSpriteRotation();
+      }
+      if (visible) this.tryShoot(now, situation);
+    }
+    executeGroupTask(now, situation) {
+      if (!this.groupTask) return false;
+      if (this.groupTask.type === "group_suppress") this.executeSuppressGroupTask(now, situation);
+      else if (this.groupTask.type === "group_anchor") this.executeAnchorGroupTask(now, situation);
+      else return false;
+      return true;
     }
     getGroupManager() {
       return this.world.groupManager || null;
@@ -3167,6 +3606,18 @@
       }
       return true;
     }
+    initializeSearchPhase(now) {
+      if (this.searchPhase) return;
+      const goal = this.goal?.active;
+      if (goal?.type === "investigate") {
+        const stage = this.goal.task?.stage || goal.stage;
+        this.searchPhase = stage === "listen" || !stage ? "listen" : "investigate";
+        this.searchPhaseStart = now;
+      } else {
+        this.searchPhase = null;
+        this.searchPhaseStart = 0;
+      }
+    }
     setIntent(newIntent, now) {
       if (newIntent === this.currentIntent) return;
       if (!this.canChangeIntent(newIntent, now)) {
@@ -3184,15 +3635,8 @@
       const minDur = MIN_INTENT_TIME[newIntent] || AI_CONFIG.INTENT_MIN_DURATION_MS;
       this.intentExpiry = now + minDur + Math.random() * (maxDur - minDur);
       this.intentTarget = null;
-      if (!keepPath) {
-        this.currentPath = null;
-        this.pathIndex = 0;
-        this.pathExpiry = 0;
-      }
-      if (newIntent === INTENT.SEARCH) {
-        this.searchPhase = null;
-        this.searchPhaseStart = 0;
-      }
+      if (!keepPath) this.clearPath();
+      if (newIntent === INTENT.SEARCH) this.initializeSearchPhase(now);
       this.isAiming = false;
       this.aimStartTime = 0;
     }
@@ -3206,13 +3650,8 @@
       const maxDur = AI_CONFIG.INTENT_MAX_DURATION_MS;
       this.intentExpiry = now + minDur + Math.random() * (maxDur - minDur);
       this.intentTarget = null;
-      this.currentPath = null;
-      this.pathIndex = 0;
-      this.pathExpiry = 0;
-      if (newIntent === INTENT.SEARCH) {
-        this.searchPhase = null;
-        this.searchPhaseStart = 0;
-      }
+      this.clearPath();
+      if (newIntent === INTENT.SEARCH) this.initializeSearchPhase(now);
       this.isAiming = false;
       this.aimStartTime = 0;
     }
@@ -3680,31 +4119,66 @@
       this.lastMoveTime = now;
       return true;
     }
+    recordTaskAttempt(result, stage, data = {}) {
+      const task = this.goal?.task;
+      if (!task || task.terminal) return null;
+      const now = this.world.clock.now();
+      task.recordAttempt(result, now, { stage, ...data });
+      return this.journal.recordTaskAttempt(task.id, stage, result, data, now);
+    }
+    clearPath() {
+      this.currentPath = null;
+      this.pathIndex = 0;
+      this.pathExpiry = 0;
+      this.currentPathTarget = null;
+    }
+    isSamePathTarget(tx, ty) {
+      if (!this.currentPathTarget) return false;
+      return Math.max(
+        Math.abs(this.currentPathTarget.gx - tx),
+        Math.abs(this.currentPathTarget.gy - ty)
+      ) <= 1;
+    }
     moveToward(tx, ty) {
       const pathfinder = this.world.pathfinding;
-      if (this.currentPath && this.pathExpiry > this.world.clock.now() && this.pathIndex < this.currentPath.length) {
+      const now = this.world.clock.now();
+      if (this.currentPath && (!this.isSamePathTarget(tx, ty) || this.pathExpiry <= now)) {
+        const expired = this.pathExpiry <= now;
+        this.logEvent(expired ? "path_expired" : "path_retargeted", {
+          tx,
+          ty,
+          previousTx: this.currentPathTarget?.gx,
+          previousTy: this.currentPathTarget?.gy,
+          reason: expired ? "expired" : "target_changed"
+        });
+        this.clearPath();
+      }
+      if (this.currentPath && this.pathIndex < this.currentPath.length) {
         const next = this.currentPath[this.pathIndex];
         if (this.entity.gx === next.gx && this.entity.gy === next.gy) this.pathIndex++;
         if (this.pathIndex < this.currentPath.length) {
           const step2 = this.currentPath[this.pathIndex];
           if (!this.canMoveTo(step2.gx, step2.gy)) {
             this.logEvent("path_abandoned", { tx, ty, stepGx: step2.gx, stepGy: step2.gy, reason: "step_blocked" });
-            this.currentPath = null;
-            this.pathIndex = 0;
-            this.pathExpiry = 0;
+            this.recordTaskAttempt("failed", "path", { tx, ty, reason: "step_blocked" });
+            this.clearPath();
           } else {
             this.moveTo(step2.gx, step2.gy);
             return;
           }
         } else {
-          this.currentPath = null;
-          this.pathIndex = 0;
+          this.clearPath();
         }
       }
-      const recentFailure = this.journal.recent(null, 8e3).find(
-        (entry) => (entry.type === "path_failed" || entry.type === "path_abandoned") && entry.data.tx === tx && entry.data.ty === ty
+      const latestPathAttempt = this.journal.findRecent(
+        null,
+        (entry) => ["path_failed", "path_abandoned", "path_planned"].includes(entry.type) && entry.data.tx === tx && entry.data.ty === ty,
+        8e3
       );
-      if (recentFailure) return;
+      if (latestPathAttempt && latestPathAttempt.type !== "path_planned") {
+        this.logEvent("decision_blocked", { intent: this.currentIntent, reason: "recent_path_failure", tx, ty, taskId: this.goal.task?.id || null });
+        return;
+      }
       const ctx = {
         targetGx: tx,
         targetGy: ty,
@@ -3715,14 +4189,20 @@
         this.currentPath = path;
         this.pathIndex = 0;
         this.pathExpiry = this.computePathExpiry(path.length);
+        this.currentPathTarget = { gx: tx, gy: ty };
         this.logEvent("path_planned", { tx, ty, length: path.length });
+        this.recordTaskAttempt("planned", "path", { tx, ty, length: path.length });
         const step2 = path[0];
         this.moveTo(step2.gx, step2.gy);
         return;
       }
+      this.clearPath();
       const step = pathfinder.stepToward(this.entity.gx, this.entity.gy, tx, ty, this.entity);
       if (step && this.canMoveTo(step.gx, step.gy)) this.moveTo(step.gx, step.gy);
-      else this.logEvent("path_failed", { tx, ty, reason: "no_route" });
+      else {
+        this.logEvent("path_failed", { tx, ty, reason: "no_route" });
+        this.recordTaskAttempt("failed", "path", { tx, ty, reason: "no_route" });
+      }
     }
     moveAwayFrom(tx, ty) {
       const dx = Math.sign(this.entity.gx - tx);
@@ -4073,13 +4553,14 @@
       if (groupManager && !groupManager.canShoot(entity, targetGx, targetGy, now)) return false;
       return true;
     }
-    trySuppressiveFire(now) {
+    trySuppressiveFire(now, situation = null) {
+      if (!situation || !this.isSuppressiveFireJustified(now, situation)) return false;
       if (now - this.lastSuppressiveFireTime < SUPPRESSIVE_FIRE_COOLDOWN_MS) return false;
       if (!this.lastSeenPlayerPos) return false;
       if (now - this.lastSeenPlayerPos.time > 2e3) return false;
       const weapon = this.entity.getActiveWeapon();
       if (!weapon) return false;
-      if (weapon.ammoId === "rocket" || weapon.ammoId === "pellet") return false;
+      if (!["pkm", "ak47"].includes(weapon.id)) return false;
       if (this.entity.currentAmmo < weapon.magazineSize * 0.3) return false;
       if (this.entity.suppression > 0.5) return false;
       if (this.entity.isReloading) return false;
@@ -4117,6 +4598,7 @@
       this.lastSuppressiveFireTime = now;
       this.lastShotTime = now;
       this.suppressiveAimStartTime = 0;
+      this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy, targetGx, targetGy, weaponId: weapon.id });
       return true;
     }
     findBestPOI() {
@@ -4158,6 +4640,7 @@
       const criticalChange = enteringCombat || enteredLowHealth || situation.playerVisible && !this.wasPlayerVisible;
       if (enteringCombat) {
         this.goal.suspend("combat", now);
+        this.logEvent("task_suspended", { taskId: this.goal.suspended?.task?.id, reason: "combat" });
         this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
       } else if (leavingCombat) {
         const pos = this.lastCombatPosition || { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
@@ -4178,10 +4661,12 @@
           returnToGoal: !!this.goal.suspended
         }, now);
         this.lastCombatPosition = null;
-        this.goal.resume(now);
+        const resumed = this.goal.resume(now);
+        if (resumed) this.logEvent("task_resumed", { taskId: this.goal.task?.id, reason: "combat_ended" });
       }
       if (this.state === AI_STATE.COMBAT) this.lastCombatPosition = { gx: this.entity.gx, gy: this.entity.gy, sectorId: this.world.currentSectorId };
       this.syncPersistentGoal(situation, now);
+      this.syncGroupTask(situation, now);
       this.wasInCombat = this.state === AI_STATE.COMBAT;
       this.wasPlayerVisible = situation.playerVisible;
       this.wasLowHealth = isLowHealth;
@@ -4194,6 +4679,12 @@
       this.executeIntent(now, situation);
     }
     executeIntent(now, situation) {
+      if (this.currentIntent === INTENT.FALL_BACK && this.groupTask && this.groupTask.status === TASK_STATE.ACTIVE) {
+        this.groupTask.suspend("urgent_survival", now);
+      }
+      if (this.currentIntent !== INTENT.FALL_BACK && this.groupTask && this.groupTask.status === TASK_STATE.ACTIVE && situation.awarenessState === "combat") {
+        if (this.executeGroupTask(now, situation)) return;
+      }
       if (this.currentIntent === INTENT.FALL_BACK) {
         this.executeFallBack(now, situation);
       } else if (this.currentIntent === INTENT.PUSH) {
@@ -4224,8 +4715,6 @@
           this.entity.smoothFaceTarget(this.world.player.gx, this.world.player.gy, now);
           this.entity.updateSpriteRotation();
           this.tryShoot(now, situation);
-        } else if (situation.lastSeenFresh) {
-          this.trySuppressiveFire(now);
         }
         return;
       }
@@ -4235,7 +4724,6 @@
     executeFlankTask(now, situation) {
       const player = this.world.player;
       if (!player || !player.isAlive) {
-        if (this.lastSeenPlayerPos && situation.lastSeenFresh) this.trySuppressiveFire(now);
         return;
       }
       const targetAnchor = { gx: player.gx, gy: player.gy };
@@ -4253,16 +4741,17 @@
           this.entity.smoothFaceTarget(player.gx, player.gy, now);
           this.entity.updateSpriteRotation();
           this.tryShoot(now, situation);
-        } else if (situation.lastSeenFresh) {
-          this.trySuppressiveFire(now);
         }
         this.logEvent("flank_position_failed", { targetGx: player.gx, targetGy: player.gy });
         return;
       }
       const flankDistance = this.entity.getDistanceTo(this.flankPosition.gx, this.flankPosition.gy, "chebyshev");
       if (flankDistance > 1) {
-        this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, this.flankPosition);
+        const before = { gx: this.entity.gx, gy: this.entity.gy };
         this.moveToward(this.flankPosition.gx, this.flankPosition.gy);
+        if (this.entity.gx !== before.gx || this.entity.gy !== before.gy) {
+          this.publishAllyAction(GROUP_ACTION_TYPE.MOVING_FLANK, { gx: this.entity.gx, gy: this.entity.gy, targetGx: this.flankPosition.gx, targetGy: this.flankPosition.gy });
+        }
         return;
       }
       this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, this.flankPosition);
@@ -4277,7 +4766,6 @@
           this.entity.faceTarget(last.gx, last.gy);
           this.entity.updateSpriteRotation();
         }
-        this.trySuppressiveFire(now);
       }
     }
     executePush(now, situation) {
@@ -4311,7 +4799,7 @@
         }
         if (this.firingPosition) {
           const d = this.entity.getDistanceTo(this.firingPosition.gx, this.firingPosition.gy, "chebyshev");
-          if (d > 1 && d < 6) {
+          if (d > 1) {
             this.moveToward(this.firingPosition.gx, this.firingPosition.gy);
             return;
           }
@@ -4325,33 +4813,23 @@
       this.tryUseMedkit(now);
       const player = this.world.player;
       const role = situation.role;
-      const ctx = situation.context;
+      situation.context;
       if (role === GROUP_ROLE.FLANK && situation.playerAlive && this.currentIntent !== INTENT.FALL_BACK) {
         if (situation.playerVisible) this.executeFlankTask(now, situation);
         else if (situation.investigationFresh) this.executeSearch(now, situation);
         return;
-      }
-      if (role === GROUP_ROLE.SUPPRESS) {
-        this.publishAllyAction(GROUP_ACTION_TYPE.SUPPRESSING, { gx: this.entity.gx, gy: this.entity.gy });
-      } else if (role === GROUP_ROLE.ANCHOR) {
-        this.publishAllyAction(GROUP_ACTION_TYPE.HOLDING, { gx: this.entity.gx, gy: this.entity.gy });
       }
       if (situation.playerVisible && player) {
         this.entity.smoothFaceTarget(player.gx, player.gy, now);
         this.entity.updateSpriteRotation();
         this.tryShoot(now, situation);
         if (this.tryThrowGrenade(now)) return;
-        if (now - this.lastStrafeTime > 1500 && Math.random() < this.personality.aggression) {
+        if (role !== GROUP_ROLE.ANCHOR && now - this.lastStrafeTime > 1500 && Math.random() < this.personality.aggression) {
           this.strafe(now);
         }
         return;
       }
       if (situation.lastSeenFresh) {
-        if (ctx && ctx.recentAllyAction && ctx.recentAllyAction.type === GROUP_ACTION_TYPE.MOVING_FLANK) {
-          if (this.trySuppressiveFire(now)) return;
-        } else {
-          if (this.trySuppressiveFire(now)) return;
-        }
         if (this.lastSeenPlayerPos) {
           this.entity.faceTarget(this.lastSeenPlayerPos.gx, this.lastSeenPlayerPos.gy);
           this.entity.updateSpriteRotation();
@@ -4367,11 +4845,23 @@
         this.executePatrol(now, situation);
         return;
       }
+      if (goal?.type !== "investigate") {
+        const distance = this.entity.getDistanceTo(investigation.gx, investigation.gy, "chebyshev");
+        if (distance > 1.5) {
+          this.moveToward(investigation.gx, investigation.gy);
+        } else {
+          this.entity.faceTarget(investigation.gx, investigation.gy);
+          this.entity.updateSpriteRotation();
+        }
+        return;
+      }
       if (!this.searchPhase) {
-        this.searchPhase = "listen";
+        const savedStage = this.goal.task?.stage || goal.stage;
+        this.searchPhase = savedStage === "listen" || !savedStage ? "listen" : "investigate";
         this.searchPhaseStart = now;
       }
-      this.setPersistentGoalStage(this.searchPhase === "listen" ? "listen" : "approach", now);
+      if (this.searchPhase === "listen") this.setPersistentGoalStage("listen", now);
+      else if (goal.stage !== "sweep") this.setPersistentGoalStage("approach", now);
       const phaseElapsed = now - this.searchPhaseStart;
       if (this.searchPhase === "listen") {
         const listenDur = AI_CONFIG.LISTEN_DURATION_MIN_MS + Math.random() * (AI_CONFIG.LISTEN_DURATION_MAX_MS - AI_CONFIG.LISTEN_DURATION_MIN_MS);
@@ -4387,20 +4877,47 @@
         return;
       }
       const d = this.entity.getDistanceTo(investigation.gx, investigation.gy, "chebyshev");
-      if (d > 1.5) {
+      const taskId = this.goal.task?.id;
+      const taskAttempts = taskId ? this.journal.recentTaskAttempts(taskId, 12e3, now).filter((entry) => entry.data?.stage === "path").sort((a, b) => a.time - b.time || a.sequence - b.sequence) : [];
+      const latestByTarget = /* @__PURE__ */ new Map();
+      for (const entry of taskAttempts) {
+        latestByTarget.set(`${entry.data.tx},${entry.data.ty}`, entry.data);
+      }
+      const failedTargets = new Set(Array.from(latestByTarget.entries()).filter(([, attempt]) => attempt.result === "failed").map(([target]) => target));
+      const failedInvestigationRoute = failedTargets.has(`${investigation.gx},${investigation.gy}`);
+      const atSearchTarget = this.searchTargetPos && this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, "chebyshev") <= 1;
+      if (d > 1.5 && failedInvestigationRoute && !(goal.stage === "sweep" && atSearchTarget)) {
+        const currentAlternativeFailed = this.searchTargetPos && failedTargets.has(`${this.searchTargetPos.gx},${this.searchTargetPos.gy}`);
+        if (!this.searchTargetPos || currentAlternativeFailed || this.searchTargetPos.gx === investigation.gx && this.searchTargetPos.gy === investigation.gy) {
+          this.searchTargetPos = null;
+          for (let attempt = 0; attempt < 8; attempt++) {
+            const candidate = this.findSearchPosition(investigation);
+            if (!candidate || candidate.gx === investigation.gx && candidate.gy === investigation.gy) continue;
+            if (failedTargets.has(`${candidate.gx},${candidate.gy}`)) continue;
+            this.searchTargetPos = candidate;
+            this.recordTaskAttempt("rerouted", "investigation_route", {
+              fromGx: investigation.gx,
+              fromGy: investigation.gy,
+              toGx: candidate.gx,
+              toGy: candidate.gy
+            });
+            break;
+          }
+        }
+        if (this.searchTargetPos) {
+          const alternativeDistance = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, "chebyshev");
+          if (alternativeDistance > 1) this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
+          else this.setPersistentGoalStage("sweep", now);
+        }
+      } else if (d > 1.5 && goal.stage !== "sweep") {
         this.moveToward(investigation.gx, investigation.gy);
       } else {
         this.setPersistentGoalStage("sweep", now);
-        if (!this.searchTargetPos) {
-          this.searchTargetPos = this.findSearchPosition(investigation);
-        }
+        if (!this.searchTargetPos) this.searchTargetPos = this.findSearchPosition(investigation);
         if (this.searchTargetPos) {
           const sd = this.entity.getDistanceTo(this.searchTargetPos.gx, this.searchTargetPos.gy, "chebyshev");
-          if (sd > 1) {
-            this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
-          } else {
-            this.searchTargetPos = this.findSearchPosition();
-          }
+          if (sd > 1) this.moveToward(this.searchTargetPos.gx, this.searchTargetPos.gy);
+          else this.searchTargetPos = this.findSearchPosition(investigation);
         }
       }
     }
